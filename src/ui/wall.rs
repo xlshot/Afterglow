@@ -4,7 +4,7 @@ use crate::gfx;
 use crate::icons as ic;
 use crate::model::*;
 use crate::theme::{self, alpha, fb, f};
-use crate::ui::kit::tone_lit;
+use crate::ui::kit::{tone, tone_lit};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, TextureId, Ui, pos2, vec2};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -105,7 +105,7 @@ fn streaks(app: &App, ui: &Ui, v: View, bass: f32, beat: f32) {
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
-    if app.juke.mix.is_empty() { reshuffle(app); }
+    if app.juke.mix.is_empty() { reshuffle(app); show_ahead(app); }
     // Fit the projected wall into the space above the buttons.
     let turn = 0.36 * (1.0 - app.deck_flat);
     let corners = [(0.0, 0.0), (1160.0, 0.0), (0.0, 760.0), (1160.0, 760.0)].map(|(x, y)| project(x, y, turn));
@@ -134,7 +134,13 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
     for (w, a) in [(18.0, 0.05), (7.0, 0.12), (1.5, 0.7)] { ui.painter().add(Shape::line(edge.clone(), Stroke::new(w, alpha(app.colors[0], a)))); }
 
     let mut clicked = None;
-    for (i, (x, y, w, h, kind)) in SLOTS.into_iter().enumerate() {
+    // The lit card goes on last, so its glow falls over the ones beside it.
+    let is_lit = |i: usize| songs[i].as_ref().is_some_and(|t| lit.as_ref() == Some(&t.id));
+    let mut order: Vec<usize> = (0..SLOTS.len()).collect();
+    order.sort_by_key(|&i| is_lit(i));
+    let dim = ui.ctx().animate_bool_with_time(egui::Id::unique("wall-dim"), (0..SLOTS.len()).any(is_lit), 0.3);
+    for i in order {
+        let (x, y, w, h, kind) = SLOTS[i];
         let song = songs[i].as_ref();
         if song.is_none() && kind != Kind::Reshuffle { continue; }
         // Cards fly in one after another after a shuffle, then drift.
@@ -152,8 +158,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
         let radius = |ww: f32, hh: f32, r: f32| (r / ww, r / hh);
         let big_card = kind == Kind::Big;
         // The playing card is lit where it stands; a card just clicked, at once.
-        let on = song.is_some_and(|t| lit.as_ref() == Some(&t.id));
-        let on = ui.ctx().animate_bool_with_time(egui::Id::unique(("wall-on", i)), on, 0.3);
+        let on = ui.ctx().animate_bool_with_time(egui::Id::unique(("wall-on", i)), is_lit(i), 0.3);
         let col = app.colors[i % 3];
 
         if y + h > 700.0 {
@@ -165,16 +170,17 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
         // Light spilling around the edges.
         for (spread, a) in [(20.0, 0.045), (11.0, 0.08), (4.0, 0.22)] {
             let g = v.quad(x - grow - spread, y - grow - spread, w + (grow + spread) * 2.0, h + (grow + spread) * 2.0);
-            let boost = 1.0 + lift.max(on * (0.9 + beat * 0.5));
-            let col = theme::mix(col, tone_lit(), on * 0.7);
+            let boost = 1.0 + lift.max(on * (2.0 + beat * 0.9));
+            let spread = spread * (1.0 + on * 0.6);
+            let col = theme::mix(col, tone_lit(), on);
             flat(ui, g, alpha(col, a * boost * k), alpha(col, a * boost * k), radius(w + spread * 2.0, h + spread * 2.0, 18.0 + spread));
         }
         // The slab's thickness shows along its left side.
         let side = v.quad(x - grow - 9.0, y - grow + 5.0, w + grow * 2.0, h + grow * 2.0);
         flat(ui, side, theme::mix(col, Color32::BLACK, 0.55), theme::mix(col, Color32::BLACK, 0.8), radius(w, h, 18.0));
-        let outline = flat(ui, q, Color32::from_rgb(52, 50, 66), Color32::from_rgb(17, 16, 24), radius(w, h, 18.0));
+        let outline = flat(ui, q, theme::mix(Color32::from_rgb(52, 50, 66), tone_lit(), on), theme::mix(Color32::from_rgb(17, 16, 24), theme::mix(tone_lit(), tone(), 0.35), on), radius(w, h, 18.0));
         ui.painter().add(Shape::closed_line(outline.clone(), Stroke::new(1.2, Color32::from_white_alpha(55 + (lift * 90.0) as u8))));
-        if on > 0.0 { ui.painter().add(Shape::closed_line(outline, Stroke::new(px(4.0).max(1.8), alpha(tone_lit(), on)))); }
+        if on > 0.0 { ui.painter().add(Shape::closed_line(outline, Stroke::new(px(3.0).max(1.6), alpha(theme::mix(tone_lit(), Color32::WHITE, 0.6), on)))); }
 
         let Some(t) = song else {
             let inner = v.quad(x + 12.0, y + 12.0, w - 24.0, h - 24.0);
@@ -189,7 +195,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
         let (ix, iy, iw, ih) = (x + 10.0, y + 10.0, w - 20.0, h - 20.0);
         let art = v.quad(ix, iy, iw, ih);
         if let Some(tex) = app.cover(ui.ctx(), t.art_url.as_deref()) {
-            let tint = Color32::from_gray((225.0 + lift.max(on) * 30.0) as u8);
+            let tint = Color32::from_gray((225.0 - 50.0 * dim + lift.max(on) * (30.0 + 50.0 * dim)) as u8);
             gfx::card(ui, tex, art, tint, tint, false, crop(iw, ih), radius(iw, ih, 12.0));
         }
         if matches!(kind, Kind::Big | Kind::Tall) {
@@ -218,7 +224,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, bass: f32, beat: f32) {
     ui.interact(Rect::from_min_max(v.p(0.0, 0.0), v.p(1160.0, 760.0)), ui.scope_id().with("wallbg"), Sense::click());
 
     match clicked.map(|i| (SLOTS[i].4, songs[i].clone())) {
-        Some((Kind::Reshuffle, _)) => reshuffle(app),
+        Some((Kind::Reshuffle, _)) => { reshuffle(app); show_ahead(app); }
         // The one already playing opens on its own.
         Some((_, Some(t))) if playing.as_ref().is_some_and(|p| p.id == t.id) => { app.peek = true; app.juke.find_playing(); }
         Some((_, Some(t))) => play_from(app, &t),
@@ -239,17 +245,76 @@ pub fn reshuffle(app: &mut App) {
         app.juke.mix.insert(0, t);
     }
     app.juke.mixed_at = Some(Instant::now());
+    app.juke.off_course(false);
     app.juke.mix_played = app.pb.track.iter().map(|t| t.id.clone()).collect();
 }
 
 /// A new song is on. When every card of this wall has had its turn, deal the next one.
 pub fn song_changed(app: &mut App) {
     let Some(p) = app.pb.track.as_ref().map(|t| t.id.clone()) else { return };
+    // Songs skipped so fast that they were never seen playing have had their turn too.
+    let j = &mut app.juke;
+    pass(&j.course, &mut j.course_at, &mut j.mix_played, &p);
     match turn_page(&mut app.juke.mix, &mut app.juke.mix_played, &p) {
         Turn::Same => {}
         Turn::Next => app.juke.mixed_at = Some(Instant::now()),
         Turn::Over => reshuffle(app),
     }
+    show_ahead(app);
+}
+
+/// Move along `course` to the song `now`, noting what was passed on the way as played.
+fn pass(course: &[String], at: &mut usize, played: &mut HashSet<String>, now: &str) {
+    if let Some(k) = course.iter().skip(*at).position(|x| x == now) {
+        played.extend(course[*at..*at + k].iter().cloned());
+        *at += k;
+    } else if let Some(k) = course.iter().position(|x| x == now) { *at = k; }
+}
+
+/// Is the wall to choose the next song? Only while Spotify hasn't been given the wall's order, or
+/// has come to the end of it. Songs added to the queue go first.
+fn leads(app: &App) -> bool {
+    let j = &app.juke;
+    app.wall && !j.elsewhere && !j.mix.is_empty() && j.picks.is_empty()
+        && (j.course.is_empty() || j.course_at + 1 >= j.course.len())
+        && app.pb.track.as_ref().is_some_and(|p| j.mix.iter().any(|t| t.id == p.id))
+}
+
+/// The card after `now`: one of this wall that hasn't played, else the first of the next wall.
+fn next_card<'a>(mix: &'a [Track], played: &HashSet<String>, now: &str) -> Option<&'a Track> {
+    let page = PAGE.min(mix.len());
+    mix[..page].iter().find(|t| t.id != now && !played.contains(&t.id)).or(mix.get(page))
+}
+
+/// Go on to the wall's next card. False if what's next isn't up to the wall.
+pub fn next(app: &mut App) -> bool {
+    if !leads(app) { return false; }
+    let Some(now) = app.pb.track.as_ref().map(|t| t.id.clone()) else { return false };
+    // Played out, with nothing behind it: deal again. The playing song leads that wall.
+    if next_card(&app.juke.mix, &app.juke.mix_played, &now).is_none() { reshuffle(app); }
+    let Some(t) = next_card(&app.juke.mix, &app.juke.mix_played, &now).cloned() else { return false };
+    play_from(app, &t);
+    true
+}
+
+/// While the wall leads, Next Up shows its cards and not the order Spotify had in mind.
+pub fn ahead(app: &App) -> Option<Vec<Track>> {
+    if !leads(app) { return None; }
+    let now = app.pb.track.as_ref()?;
+    let t = next_card(&app.juke.mix, &app.juke.mix_played, &now.id)?;
+    let mut v = order_from(&app.juke.mix, &t.id, Some(&now.id), &app.juke.mix_played)?;
+    v.retain(|x| x.id != now.id && !app.juke.mix_played.contains(&x.id));
+    Some(v)
+}
+fn show_ahead(app: &mut App) { if let Some(q) = ahead(app) { app.queue = q; } }
+
+/// Skip ahead to a song that is coming up. False if it isn't one of the wall's.
+pub fn jump(app: &mut App, t: &Track) -> bool {
+    if !app.wall || app.juke.elsewhere || !app.juke.picks.is_empty() || !app.juke.mix.iter().any(|x| x.id == t.id) { return false; }
+    let ids: Vec<String> = app.queue.iter().take_while(|x| x.id != t.id).map(|x| x.id.clone()).collect();
+    app.juke.mix_played.extend(ids);
+    play_from(app, t);
+    true
 }
 
 #[derive(PartialEq, Debug)]
@@ -275,10 +340,14 @@ fn turn_page(mix: &mut [Track], played: &mut HashSet<String>, now: &str) -> Turn
 fn play_from(app: &mut App, t: &Track) {
     let heard = app.pb.track.as_ref().map(|p| p.id.as_str());
     let Some(order) = order_from(&app.juke.mix, &t.id, heard, &app.juke.mix_played) else { return };
-    let uris = order.iter().take(400).map(|t| t.uri.clone()).collect();
+    let order: Vec<Track> = order.into_iter().take(400).collect();
+    let uris = order.iter().map(|t| t.uri.clone()).collect();
     app.juke.asked = Some((t.id.clone(), Instant::now()));
     // The order is already shuffled; Spotify mustn't shuffle it again.
     app.send(Cmd::Shuffle(false));
+    app.juke.off_course(false);
+    app.juke.course = order.iter().map(|t| t.id.clone()).collect();
+    app.set_lineup(order);
     app.send(Cmd::PlayUris { uris, start: 0 });
 }
 
@@ -306,6 +375,33 @@ mod tests {
         assert_eq!(order("b", Some("d"), &["a", "d"]).unwrap(), "bceda");
         assert_eq!(order("b", None, &[]).unwrap(), "bcdea");
         assert!(order("z", None, &[]).is_none());
+    }
+
+    #[test]
+    fn skipping_past_the_wall_deals_the_next_one() {
+        let t = |i: usize| Track { id: format!("s{i:02}"), ..Default::default() };
+        let mut mix: Vec<Track> = (0..30).map(t).collect();
+        let course: Vec<String> = mix.iter().map(|t| t.id.clone()).collect();
+        // Only some of the songs are ever seen playing.
+        let (mut at, mut played) = (0, HashSet::new());
+        for i in [0, 4, PAGE - 1] {
+            pass(&course, &mut at, &mut played, &t(i).id);
+            assert_eq!(turn_page(&mut mix, &mut played, &t(i).id), Turn::Same, "{i}");
+        }
+        pass(&course, &mut at, &mut played, &t(PAGE + 2).id);
+        assert_eq!(turn_page(&mut mix, &mut played, &t(PAGE + 2).id), Turn::Next);
+        assert_eq!(mix[0].id, t(PAGE + 2).id);
+        // Going back doesn't count as skipping.
+        pass(&course, &mut at, &mut played, &t(3).id);
+        assert_eq!((at, played.len()), (3, 1));
+        // Nothing in Spotify's hands yet: the wall's own cards come first, then the next wall's.
+        let mut played: HashSet<String> = [mix[0].id.clone()].into();
+        for i in 1..=PAGE {
+            let n = next_card(&mix, &played, &mix[i - 1].id).unwrap().id.clone();
+            assert_eq!(n, mix[i].id);
+            played.insert(n);
+        }
+        assert!(next_card(&mix[..3], &mix[..3].iter().map(|t| t.id.clone()).collect(), &mix[2].id).is_none());
     }
 
     #[test]

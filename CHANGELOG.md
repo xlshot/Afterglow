@@ -1,5 +1,10 @@
 # Changes
 
+## 1.1.3
+- On the shuffle wall, skipping goes from card to card, and a new wall is dealt once you skip past the last one
+- The playing card on the wall stands out more: a bright frame and glow, with the others dimmed
+- Next Up shows the wall's own order as soon as shuffle is on
+
 ## 1.1.2
 - Covers no longer show through the Lyrics panel or poke out below it as it slides
 

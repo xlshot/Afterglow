@@ -66,6 +66,11 @@ pub struct State {
     pub mixed_at: Option<Instant>,
     /// Songs of the current wall that have been played.
     pub mix_played: HashSet<String>,
+    /// The order Spotify was given to play the wall in, and how far it is. Empty until then.
+    pub course: Vec<String>,
+    pub course_at: usize,
+    /// Another list was put on by hand, so the wall doesn't decide what's next.
+    pub elsewhere: bool,
     /// The card last clicked, lit until Spotify catches up.
     pub asked: Option<(String, Instant)>,
     /// The record whose whole album is being played, once it has moved past the song on it.
@@ -85,6 +90,7 @@ impl State {
         (self.pos, self.front) = (0.0, 0);
         self.seen_track.clear();
         self.mix.clear();
+        self.off_course(false);
         (self.album_at, self.guest, self.turned) = (None, None, None);
     }
     /// Stand only some of the songs in the row. Leaves everything as it is if there would be none.
@@ -140,6 +146,10 @@ impl State {
     pub fn up(&self, playing: Option<&Track>) -> bool {
         let (Some(s), Some(p)) = (self.songs.get(self.front), playing) else { return false };
         s.id == p.id || (self.album_at == Some(self.front) && s.album_id == p.album_id)
+    }
+    pub fn off_course(&mut self, elsewhere: bool) {
+        self.course.clear();
+        (self.course_at, self.elsewhere) = (0, elsewhere);
     }
     pub fn started(&mut self, id: &str) {
         if let Some(i) = self.picks.iter().position(|t| t.id == id) { self.picks.remove(i); }

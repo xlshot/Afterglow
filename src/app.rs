@@ -65,6 +65,8 @@ pub struct App {
     pub sleep_at: Option<Instant>,
     sleep_volume: Option<u8>,
     volume_set: Option<Instant>,
+    /// The song at whose end the wall last chose the next one.
+    wall_took: String,
     /// The part of a percent that a slow drag or scroll hasn't added up to yet.
     pub volume_rest: f32,
     pub ab: (Option<u32>, Option<u32>),
@@ -169,7 +171,7 @@ impl App {
             art_requested: HashSet::new(),
             colors: [Color32::from_rgb(150, 90, 255), Color32::from_rgb(255, 70, 160), Color32::from_rgb(40, 210, 255)],
             scene: Scene::Home, drawer: None, palette: Palette::default(), filter: String::new(), toasts: Vec::new(), notices: Vec::new(), unread: false, autoplayed: String::new(),
-            mini: false, sleep_at: None, sleep_volume: None, volume_set: None, volume_rest: 0.0, ab: (None, None),
+            mini: false, sleep_at: None, sleep_volume: None, volume_set: None, wall_took: String::new(), volume_rest: 0.0, ab: (None, None),
             listened_ms: 0.0, skip_guard: Instant::now(), energy_time: 0.0, shot_pending: 0, shot: Default::default(),
             juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, card_slide: [0.0; 2], side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
             demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, here: None, last_save: Instant::now(),
@@ -226,6 +228,8 @@ impl App {
 
     /// Route a command to Spotify, or act it out locally in demo mode.
     pub fn send(&mut self, cmd: Cmd) {
+        // On the wall, skipping goes from card to card.
+        if matches!(cmd, Cmd::Next) && views::wall::next(self) { return; }
         let demo_cmd = self.is_demo() && !matches!(cmd, Cmd::Login { .. } | Cmd::Logout | Cmd::LoadArt(_));
         if !demo_cmd { let _ = self.api.tx.send(cmd); return; }
         let now = self.progress();
@@ -418,7 +422,7 @@ impl App {
                     if query == self.palette.sent || query == self.search_query { self.results = (query, tracks, collections); }
                 }
                 Event::Artist { id, artist } => { self.artists.insert(id, artist); }
-                Event::Queue(q) => self.queue = if self.pb.shuffle || self.pb.repeat == Repeat::Track { q } else { whole_queue(q, self.pb.track.as_ref(), &self.lineup) },
+                Event::Queue(q) => self.queue = if let Some(cards) = views::wall::ahead(self) { cards } else if self.pb.shuffle || self.pb.repeat == Repeat::Track { q } else { whole_queue(q, self.pb.track.as_ref(), &self.lineup) },
                 Event::Here { message, done } => { if done { self.toast(message.clone()); } self.here = Some((message, done)); }
                 Event::Devices(d) => self.devices = d,
                 Event::Liked { uri, liked } => { self.liked.insert(uri, liked); }
@@ -488,6 +492,7 @@ impl App {
         self.send(Cmd::Repeat(r));
     }
 
+    pub fn set_lineup(&mut self, list: Vec<Track>) { self.lineup = list; }
     pub fn play_list(&mut self, tracks: &[Track], start: usize) {
         let skip: usize = tracks.iter().take(start).filter(|t| self.store.is_blocked(t)).count();
         let list: Vec<&Track> = tracks.iter().filter(|t| !self.store.is_blocked(t)).collect();
@@ -497,6 +502,7 @@ impl App {
         let (list, start) = if list.len() <= 400 { (&list[..], start) } else { (&list[start..], 0) };
         let uris: Vec<String> = list.iter().take(400).map(|t| t.uri.clone()).collect();
         self.lineup = list.iter().take(400).map(|t| (*t).clone()).collect();
+        self.juke.off_course(true);
         // Playing something in order from another page puts the wall away; on Home it stays as it is.
         if self.scene != Scene::Home { (self.wall, self.wall_set) = (false, Instant::now()); }
         if !self.is_demo() { self.send(Cmd::Shuffle(false)); }
@@ -506,8 +512,10 @@ impl App {
     /// Skip ahead to a song in Next Up, keeping everything after it.
     pub fn play_next_up(&mut self, i: usize) {
         let Some(t) = self.queue.get(i).cloned() else { return };
+        if views::wall::jump(self, &t) { return; }
         let added = self.juke.picks.iter().any(|p| p.id == t.id);
         if let Some(context) = self.pb.context.clone().filter(|_| !added) {
+            self.juke.off_course(true);
             return self.send(Cmd::PlayIn { context, uri: t.uri });
         }
         // Look after the playing song first, as a song can be in a list twice.
@@ -978,6 +986,11 @@ impl App {
                     self.autoplayed = t.id.clone();
                     self.send(Cmd::Queue(s.uri));
                 }
+            }
+            // Spotify would go on with a song of its own; the wall's next card takes over just before.
+            if !self.is_demo() && self.pb.playing && self.pb.repeat != Repeat::Track && t.duration_ms > 5000 && t.duration_ms.saturating_sub(now) < 700 && self.wall_took != t.id {
+                self.wall_took = t.id.clone();
+                views::wall::next(self);
             }
             if self.is_demo() && self.pb.playing && now >= t.duration_ms {
                 match self.pb.repeat { Repeat::Track => self.seek(0), _ => self.send(Cmd::Next) }

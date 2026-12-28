@@ -15,7 +15,7 @@ pub mod palette;
 pub mod record;
 pub mod search;
 pub mod shell;
-mod wall;
+pub mod wall;
 
 use crate::app::{App, Scene};
 use crate::audio::Analysis;

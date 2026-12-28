@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Afterglow: your Spotify, in a jukebox</title>
+<meta name="description" content="A free Windows player for your Spotify music. Flip through covers like records, turn the case around, and watch everything change color with the album.">
+<meta property="og:title" content="Afterglow">
+<meta property="og:description" content="Your Spotify, in a jukebox. Free for Windows.">
+<meta property="og:image" content="https://afterglow.xlshot.com/img/share.jpg">
+<meta property="og:url" content="https://afterglow.xlshot.com/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.png">
+<style>
+@font-face { font-family: Jakarta; font-weight: 500; font-display: swap; src: url(img/jakarta-medium.woff2) format("woff2"); }
+@font-face { font-family: Jakarta; font-weight: 700; font-display: swap; src: url(img/jakarta-bold.woff2) format("woff2"); }
+@property --deep { syntax: "<color>"; inherits: true; initial-value: #150c2e; }
+@property --tone { syntax: "<color>"; inherits: true; initial-value: #6a4bc4; }
+@property --lit { syntax: "<color>"; inherits: true; initial-value: #8ff5da; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body { --deep: #150c2e; --tone: #6a4bc4; --lit: #8ff5da; margin: 0; background: var(--deep); color: #f3effc; font: 500 1.0625rem/1.6 Jakarta, system-ui, sans-serif; transition: --deep .7s, --tone .7s, --lit .7s; overflow-x: hidden; }
+a { color: var(--lit); text-underline-offset: .2em; }
+:focus-visible { outline: 3px solid var(--lit); outline-offset: 4px; border-radius: 6px; }
+h1, h2, h3, p, ol, dl, dd, figure { margin: 0; }
+h1, h2, h3 { font-weight: 700; letter-spacing: -.025em; line-height: 1.08; text-wrap: balance; }
+.wrap { width: min(1180px, 100% - 2.5rem); margin-inline: auto; }
+
+header { display: flex; justify-content: space-between; align-items: center; padding-block: 1.25rem; }
+.brand { display: flex; gap: .7rem; align-items: center; font-weight: 700; font-size: 1.15rem; }
+.brand img { width: 36px; height: 36px; }
+
+.top { position: relative; padding-bottom: 4.5rem; background: radial-gradient(62% 40% at 50% 60%, color-mix(in srgb, var(--tone) 55%, transparent), transparent 100%); }
+.pitch { text-align: center; padding-top: clamp(1.5rem, 4vw, 3.25rem); }
+h1 { font-size: clamp(2.5rem, 7vw, 5.25rem); max-width: 13ch; margin-inline: auto; }
+.pitch > p { max-width: 34rem; margin: 1.25rem auto 0; color: #d6cfe8; font-size: 1.125rem; }
+.get { display: inline-block; margin-top: 1.75rem; padding: 1rem 1.9rem; border-radius: 999px; background: var(--lit); color: #0c0718; font-weight: 700; font-size: 1.125rem; text-decoration: none; box-shadow: 0 0 44px -8px var(--lit); }
+.get:hover { filter: brightness(1.08); }
+.pitch .needs { font-size: .95rem; margin-top: .9rem; color: #b9b0d0; }
+
+.pitch .phone { display: none; margin-top: .3rem; }
+@media (hover: none) and (pointer: coarse) { .pitch .phone { display: block; } }
+
+/* The jukebox */
+.row { --z: clamp(190px, 30vw, 340px); position: relative; height: calc(var(--z) * 1.05 + 36px); margin-top: 1.75rem; perspective: 1300px; touch-action: pan-y; overflow: clip; }
+.rec { position: absolute; left: 50%; top: 14px; width: var(--z); height: var(--z); margin-left: calc(var(--z) / -2); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; transform-style: preserve-3d; transition: transform .5s cubic-bezier(.2, .8, .25, 1), opacity .4s; }
+.rec:focus-visible { outline-offset: 8px; }
+.case { position: absolute; inset: 0; transform-style: preserve-3d; transition: transform .6s cubic-bezier(.3, .7, .2, 1); }
+.rec.turned .case { transform: rotateY(180deg); }
+.front, .rear { position: absolute; inset: 0; border-radius: 16px; backface-visibility: hidden; overflow: hidden; border: 1.5px solid color-mix(in srgb, var(--lit) 55%, transparent); }
+.front img { display: block; width: 100%; height: 100%; }
+.rec:not(.up) .front { filter: brightness(.55); }
+.rear { transform: rotateY(180deg); background: #0e0820; padding: 8%; text-align: left; display: flex; flex-direction: column; font-size: calc(var(--z) * .047); line-height: 1.35; }
+.rear b { font-size: 1.45em; letter-spacing: -.02em; }
+.rear ol { list-style: none; padding: 0; margin-top: 7%; }
+.rear li { display: flex; justify-content: space-between; padding: .5em 0; border-top: 1px solid #ffffff1f; }
+.rear li span { color: #b9b0d0; font-variant-numeric: tabular-nums; }
+.disc { position: absolute; inset: 3%; border-radius: 50%; background: radial-gradient(circle, var(--tone) 0 15%, #07040f 15.5% 17%, transparent 17%), repeating-radial-gradient(circle, #0b0814 0 3px, #15111f 3px 4px); transition: transform .5s .12s cubic-bezier(.2, .8, .25, 1); transform: translateZ(-2px); }
+.rec.up:not(.turned) .disc { transform: translate3d(24%, 0, -2px); }
+.rec:not(.up) .disc { visibility: hidden; }
+.playing { display: flex; justify-content: center; align-items: center; gap: 1.5rem; margin-top: 1rem; }
+.playing div { min-width: 13rem; text-align: center; line-height: 1.35; }
+.playing b { display: block; font-size: 1.5rem; letter-spacing: -.02em; }
+.playing span { color: #c9c0de; }
+.step { width: 3rem; height: 3rem; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--lit) 60%, transparent); background: #0b0619; color: #fff; cursor: pointer; display: grid; place-items: center; }
+.step:hover { background: color-mix(in srgb, var(--tone) 50%, #0b0619); }
+.try { text-align: center; color: #c9c0de; font-size: .95rem; margin-top: 1.1rem; }
+
+/* The real thing */
+.shot img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid #ffffff24; }
+.app { padding-block: 1rem 6rem; }
+.app h2 { font-size: clamp(1.9rem, 4.2vw, 3.1rem); max-width: 20ch; margin-bottom: 1.1rem; }
+.app .lead { max-width: 38rem; color: #d6cfe8; margin-bottom: 2.25rem; }
+.pair { display: grid; grid-template-columns: 7fr 5fr; gap: 2rem 3.5rem; align-items: center; margin-top: 5.5rem; }
+.pair:nth-of-type(odd) { grid-template-columns: 5fr 7fr; }
+.pair:nth-of-type(odd) .shot { order: 2; }
+.pair h3 { font-size: clamp(1.5rem, 2.8vw, 2.15rem); margin-bottom: .8rem; }
+.pair p { color: #d6cfe8; max-width: 30rem; }
+
+.setup { background: #0a0616; padding-block: 5.5rem; }
+.setup h2 { font-size: clamp(1.9rem, 4.2vw, 3.1rem); margin-bottom: 2.75rem; }
+.setup ol.steps { list-style: none; counter-reset: s; padding: 0; display: grid; gap: 2.75rem; }
+.steps > li { counter-increment: s; display: grid; grid-template-columns: 4.5rem 1fr; }
+.steps > li::before { content: counter(s); font-weight: 700; font-size: 3rem; line-height: 1; letter-spacing: -.04em; color: var(--lit); }
+.steps h3 { font-size: 1.4rem; margin-bottom: .55rem; }
+.steps p { max-width: 42rem; color: #d6cfe8; }
+.steps p + p, .steps details { margin-top: .8rem; }
+summary { cursor: pointer; font-weight: 700; padding-block: .35rem; }
+details ol { padding-left: 1.3rem; max-width: 42rem; color: #d6cfe8; }
+details li { padding-block: .3rem; }
+code { font: 700 .95em Jakarta, sans-serif; color: #fff; background: #ffffff17; padding: .15em .45em; border-radius: 6px; overflow-wrap: anywhere; }
+.copy { font: 700 .875rem Jakarta, sans-serif; margin-left: .35rem; padding: .3rem .8rem; border-radius: 999px; border: 1px solid var(--lit); background: none; color: var(--lit); cursor: pointer; }
+.last { margin-top: 3.5rem; display: flex; flex-wrap: wrap; gap: 1rem 1.75rem; align-items: center; }
+.last .get { margin: 0; }
+
+footer { background: #0a0616; padding-block: 2rem 3rem; color: #aaa1c2; font-size: .95rem; }
+footer .wrap { border-top: 1px solid #ffffff1f; padding-top: 1.75rem; }
+footer p { max-width: 44rem; }
+
+@media (max-width: 760px) {
+  .pair, .pair:nth-of-type(odd) { grid-template-columns: 1fr; margin-top: 3.75rem; gap: 1.35rem; }
+  .pair:nth-of-type(odd) .shot { order: 0; }
+  .steps > li { grid-template-columns: 2.9rem 1fr; }
+  .steps > li::before { font-size: 2.1rem; }
+  .row { --z: 58vw; margin-top: 1rem; }
+  .playing { gap: .5rem; }
+  .app { padding-bottom: 4rem; } .setup { padding-block: 4rem; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before { transition-duration: .01s !important; scroll-behavior: auto !important; } }
+</style>
+</head>
+<body>
+<div class="top">
+  <header class="wrap">
+    <div class="brand"><img src="img/icon.png" alt="" width="36" height="36">Afterglow</div>
+    <a href="#setup">How to set it up</a>
+  </header>
+  <main>
+    <div class="pitch wrap">
+      <h1>Your Spotify, in a jukebox</h1>
+      <p>Afterglow is a Windows player for the music you already have on Spotify. Flip through the covers like records, and the whole room takes on the album's colors.</p>
+      <a class="get" href="https://github.com/xlshot/Afterglow/releases/latest/download/Afterglow-Setup.exe">Download for Windows</a>
+      <p class="needs">Free. Needs Windows 10 or 11 and Spotify Premium.</p>
+      <p class="needs phone">On your phone? Open this page on your PC to install it.</p>
+    </div>
+    <div class="row" id="row" role="group" aria-label="Records you can flip through"></div>
+    <div class="playing">
+      <button class="step" id="prev" aria-label="Previous record"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 3.5 6 9l5.5 5.5"/></svg></button>
+      <div aria-live="polite"><b id="song"></b><span id="by"></span></div>
+      <button class="step" id="next" aria-label="Next record"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5 12 9l-5.5 5.5"/></svg></button>
+    </div>
+    <p class="try wrap">Try it here: flip through, or click the front cover to turn the case around.</p>
+  </main>
+</div>
+
+<section class="app">
+  <div class="wrap">
+    <h2>This is the real thing</h2>
+    <p class="lead">Lyrics and what's next sit beside the jukebox. Slide either one away when you want the room. The music plays inside Afterglow, so the Spotify app can stay closed. Press T and the whole room leans in.</p>
+    <figure class="shot"><img src="img/home.webp" srcset="img/home-s.webp 840w, img/home.webp 1680w" sizes="(max-width: 1220px) 95vw, 1180px" width="1680" height="1050" alt="Afterglow's main screen in green: a large album cover with its record sliding out, playlists on the left, lyrics and the next songs on the right, and the control panel below."></figure>
+    <div class="pair">
+      <figure class="shot"><img loading="lazy" src="img/back.webp" srcset="img/back-s.webp 840w, img/back.webp 1680w" sizes="(max-width: 760px) 95vw, 680px" width="1680" height="1050" alt="The album case turned around, with its track list on the back."></figure>
+      <div><h3>Turn the case around</h3><p>Click the album that's playing and it flips over. The track list is on the back, like on a real CD. Pick a song, or add one to the queue.</p></div>
+    </div>
+    <div class="pair">
+      <figure class="shot"><img loading="lazy" src="img/wall.webp" srcset="img/wall-s.webp 840w, img/wall.webp 1680w" sizes="(max-width: 760px) 95vw, 680px" width="1680" height="1050" alt="A wall of album covers, with the playing one lit up."></figure>
+      <div><h3>Shuffle deals a wall</h3><p>Turn on shuffle and your playlist becomes a wall of covers. The one that's playing lights up. Click any other to jump to it.</p></div>
+    </div>
+    <div class="pair">
+      <figure class="shot"><img loading="lazy" src="img/big.webp" srcset="img/big-s.webp 840w, img/big.webp 1680w" sizes="(max-width: 760px) 95vw, 680px" width="1680" height="1050" alt="Big screen mode: the cover, a record with its needle down, and large lyrics."></figure>
+      <div><h3>Put it on the big screen</h3><p>Press G for just the record, the lyrics and the light. Made for a TV across the room or the second monitor.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="setup" id="setup">
+  <div class="wrap">
+    <h2>Set it up once</h2>
+    <ol class="steps">
+      <li><div>
+        <h3>Install Afterglow</h3>
+        <p>Run the file you downloaded. Windows may say "Windows protected your PC", because Afterglow isn't signed with a paid certificate. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+        <p>It opens with made-up albums, so you can look around before you sign in.</p>
+      </div></li>
+      <li><div>
+        <h3>Get a Client ID</h3>
+        <p>Spotify asks for this code before an app like Afterglow can sign in. If a friend sent you theirs, use that. They need to add the email on your Spotify account first.</p>
+        <details>
+          <summary>Make your own, it's free</summary>
+          <ol>
+            <li>Open the <a href="https://developer.spotify.com/dashboard">Spotify developer dashboard</a>, sign in and choose <strong>Create app</strong>. Any name and description will do.</li>
+            <li>Under Redirect URIs, add <code id="uri">http://127.0.0.1:8898/callback</code><button class="copy" id="copy" type="button">Copy</button></li>
+            <li>Tick <strong>Web API</strong>, save, and copy the <strong>Client ID</strong>.</li>
+          </ol>
+        </details>
+      </div></li>
+      <li><div>
+        <h3>Connect Spotify</h3>
+        <p>In Afterglow, click <strong>Connect Spotify</strong>, paste the Client ID and say yes in your browser. Your playlists fill the jukebox. New versions of Afterglow are offered inside the app.</p>
+      </div></li>
+    </ol>
+    <div class="last">
+      <a class="get" href="https://github.com/xlshot/Afterglow/releases/latest/download/Afterglow-Setup.exe">Download for Windows</a>
+      <a href="https://github.com/xlshot/Afterglow">See the code on GitHub</a>
+    </div>
+  </div>
+</section>
+<footer><div class="wrap"><p>Afterglow is a personal project. It isn't made by, or connected to, Spotify. The albums on this page are made up.</p></div></footer>
+
+<script>
+// name, artist, tracks, then the page's colors: background, glow, highlight
+const records = [
+  ["Neon Tide", "Violet Harbor", ["Undertow Lights", "Salt & Static", "Midnight Marina", "Glasswater"], "#150c2e", "#6a4bc4", "#8ff5da"],
+  ["Paper Planets", "Juniper Kade", ["Orbit Me", "Cardboard Moon", "Slow Gravity", "Comet Tail"], "#270b22", "#a8447f", "#f0a6ff"],
+  ["Afterhours Atlas", "The Low Meridian", ["Last Train North", "Sodium Glow", "Empty Arcade", "4AM Diner"], "#1f1808", "#8c6a24", "#ffc978"],
+  ["Big Sky Frequencies", "Ember Range", ["Flathead", "Chinook Wind", "Copper Hill", "Gallatin"], "#07211f", "#23786f", "#8effc4"],
+  ["Chrome Bloom", "SYNTHIA", ["Petal Voltage", "Mirrorball Heart", "Liquid Metal", "Bloom Again"], "#26120d", "#94543a", "#f2a8ff"],
+  ["Soft Machines", "Oslo Parade", ["Dial Tone Lullaby", "Warm Circuit", "Analog Rain", "Servo"], "#130f33", "#5a55c9", "#9be9ff"],
+  ["Redshift", "Kilo Vance", ["Doppler", "Event Horizon", "Faster Than Home", "Red Giant"], "#290c12", "#a53c48", "#ffa3b5"],
+  ["Sunday Static", "Marlow June", ["Porch Radio", "Honey Haze", "Window Seat", "Long Way Down"], "#14200a", "#55812f", "#ffe57a"],
+];
+const $ = id => document.getElementById(id), row = $("row");
+let front = 5, turned = false;
+const time = (a, n) => { const s = 150 + (a * 37 + n * 53) % 97; return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+const cases = records.map(([album, artist, tracks], i) => {
+  const b = document.createElement("button");
+  b.className = "rec"; b.type = "button";
+  b.innerHTML = `<span class="disc"></span><span class="case"><span class="front"><img src="img/c${i}.webp" alt="" width="384" height="384" draggable="false"></span><span class="rear" aria-hidden="true"><b></b><span></span></span></span>`;
+  b.querySelector(".rear b").textContent = album;
+  b.querySelector(".rear > span").textContent = artist;
+  const list = document.createElement("ol");
+  tracks.forEach((t, n) => { const li = document.createElement("li"), d = document.createElement("span"); d.textContent = time(i, n); li.append(t, d); list.append(li); });
+  b.querySelector(".rear").append(list);
+  b.onclick = () => { if (dragged) return; i === front ? (turned = !turned, show()) : go(i); };
+  row.append(b);
+  return b;
+});
+function go(i) { front = Math.max(0, Math.min(records.length - 1, i)); turned = false; show(); }
+function show() {
+  cases.forEach((b, i) => {
+    const d = i - front, a = Math.abs(d), s = Math.sign(d);
+    b.style.transform = a ? `translateX(${s * (127 + (a - 1) * 108)}%) translateZ(${-60 - a * 50}px)` : "none";
+    b.style.zIndex = 20 - a;
+    b.style.opacity = a > 3 ? 0 : 1;
+    b.style.pointerEvents = a > 3 ? "none" : "";
+    b.tabIndex = a ? -1 : 0;
+    b.classList.toggle("up", !a);
+    b.classList.toggle("turned", !a && turned);
+    b.setAttribute("aria-label", a ? records[i][0] : turned ? `${records[i][0]}: ${records[i][2].join(", ")}. Turn the case back` : `${records[i][0]}. Turn the case around`);
+  });
+  const [album, artist, tracks, deep, tone, lit] = records[front], st = document.body.style;
+  st.setProperty("--deep", deep); st.setProperty("--tone", tone); st.setProperty("--lit", lit);
+  $("song").textContent = tracks[0]; $("by").textContent = artist;
+  $("prev").disabled = !front; $("next").disabled = front === records.length - 1;
+  $("prev").style.opacity = front ? 1 : .35; $("next").style.opacity = front < records.length - 1 ? 1 : .35;
+}
+$("prev").onclick = () => go(front - 1);
+$("next").onclick = () => go(front + 1);
+row.addEventListener("keydown", e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); go(front + (e.key === "ArrowRight" ? 1 : -1)); cases[front].focus(); } });
+// Drag or swipe
+let from = null, dragged = false;
+row.addEventListener("pointerdown", e => { from = e.clientX; dragged = false; });
+addEventListener("pointermove", e => { if (from !== null && Math.abs(e.clientX - from) > 60) { go(front + (e.clientX < from ? 1 : -1)); from = e.clientX; dragged = true; } });
+for (const n of ["pointerup", "pointercancel"]) addEventListener(n, () => { from = null; setTimeout(() => dragged = false); });
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("uri").textContent); $("copy").textContent = "Copied"; }
+  catch { getSelection().selectAllChildren($("uri")); $("copy").textContent = "Selected, press Ctrl+C"; }
+  setTimeout(() => $("copy").textContent = "Copy", 2500);
+};
+show();
+</script>
+</body>
+</html>
