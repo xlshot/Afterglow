@@ -1,5 +1,8 @@
 # Changes
 
+## 1.1.2
+- Covers no longer show through the Lyrics panel or poke out below it as it slides
+
 ## 1.1.1
 - The records on the jukebox stand in the playlist's own order again
 - Lyrics and Next Up keep their size, and each slides out of its own spot

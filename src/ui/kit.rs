@@ -60,7 +60,8 @@ pub fn panel(ui: &Ui, r: Rect, radius: u8) {
 /// A floating panel: near-black glass with a neon edge in the art's color.
 pub fn neon(ui: &Ui, r: Rect, radius: f32) {
     theme::halo(ui, r, radius, tone(), 0.28);
-    theme::gradient(ui, r, radius, Color32::from_rgba_unmultiplied(13, 8, 30, 232), Color32::from_rgba_unmultiplied(6, 4, 16, 240));
+    // Solid: a light cover sliding by underneath would show through even a little glass.
+    theme::gradient(ui, r, radius, Color32::from_rgb(13, 8, 32), Color32::from_rgb(6, 4, 17));
     ui.painter().rect_stroke(r, radius.round() as u8, Stroke::new(1.2, tone_edge()), StrokeKind::Inside);
 }
 

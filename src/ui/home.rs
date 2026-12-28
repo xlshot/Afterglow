@@ -43,8 +43,10 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
     if app.lyrics_big {
         lyrics_card(app, ui, middle.shrink2(vec2(16.0, 6.0)), audio, true);
     } else {
-        // With the lyrics away, the records run on to the window's edge.
-        let open = if app.card_slide[0] > 0.0 { area.max.x } else { 0.0 };
+        // The records run on behind the cards, so nothing jumps when one slides; with a card away
+        // they reach the window's edge.
+        let covered = column.max.x - 10.0;
+        let open = covered + (area.max.x - covered).max(0.0) * app.card_slide[0].max(app.card_slide[1]);
         machine(app, ui, middle, open, audio);
     }
     let from = super::lean::mark(ui);
