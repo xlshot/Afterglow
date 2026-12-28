@@ -4,7 +4,8 @@
 - Playing an album gives it the jukebox to itself, turned to its track list, so it always matches Next Up. A button leads back to your playlist, which also returns once something else plays
 - Shuffle on an album shuffles just that album
 - Far fewer requests to Spotify, so its limits are much harder to run into: pause, skip and what's playing are handled inside Afterglow, and long lists are remembered between starts
-- If Spotify does set a limit, Afterglow says when it ends and waits for it, even after a restart
+- If Spotify does set a limit, Afterglow says when it ends, waits for it, and keeps doing everything that still works
+- Your library shows at once when Afterglow starts
 
 ## 1.1.3
 - On the shuffle wall, skipping goes from card to card, and a new wall is dealt once you skip past the last one

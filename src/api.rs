@@ -441,6 +441,7 @@ async fn do_login(ctx: &Arc<Ctx>, client_id: String) -> Result<()> {
     // Left out when everything asked for was allowed.
     let scope = if t.scope.is_empty() { SCOPES.to_string() } else { t.scope };
     let refresh = t.refresh_token.ok_or_else(|| anyhow!("no refresh token returned"))?;
+    if let Some(p) = me_path() { let _ = std::fs::remove_file(p); }
     if let Err(e) = save_session(&client_id, &refresh, &scope) {
         ctx.toast(format!("Signed in, but could not save the session: {e}"));
     }
@@ -736,7 +737,11 @@ async fn poll_loop(ctx: Arc<Ctx>) {
         let state = ctx.session.lock().await.as_ref().map(|s| s.announced);
         if let Some(announced) = state {
             if !announced {
-                match get(&ctx, "/me", &[]).await {
+                // The name is only for show, so it is asked for once per sign-in, and never waited for.
+                let client = ctx.session.lock().await.as_ref().map(|s| s.client_id.clone()).unwrap_or_default();
+                let known = recall_me().filter(|m| m.2 == client);
+                let me = match known { Some(m) => Ok(json!({ "id": m.0, "display_name": m.1 })), None => get(&ctx, "/me", &[]).await };
+                match me {
                     Ok(me) => {
                         let mut g = ctx.session.lock().await;
                         if ctx.epoch() == epoch && let Some(sess) = g.as_mut() {
@@ -748,15 +753,14 @@ async fn poll_loop(ctx: Arc<Ctx>) {
                             delay = Duration::ZERO;
                         }
                     }
-                    Err(e) if status_of(&e) == 429 && let Some(me) = recall_me() => {
+                    Err(e) if status_of(&e) == 429 => {
                         ctx.toast(e.to_string());
                         let mut g = ctx.session.lock().await;
-                        if ctx.epoch() == epoch && let Some(sess) = g.as_mut().filter(|x| x.client_id == me.2) {
+                        if ctx.epoch() == epoch && let Some(sess) = g.as_mut() {
                             sess.announced = true;
-                            *ctx.me.lock().unwrap() = me.0;
-                            ctx.emit(Event::LoggedIn { user: me.1 });
+                            ctx.emit(Event::LoggedIn { user: "you".into() });
                             delay = Duration::ZERO;
-                        } else { delay = Duration::from_secs(30); }
+                        }
                     }
                     Err(e) => {
                         if !had_error { ctx.toast(format!("Can't reach Spotify: {e}")); }
@@ -1027,7 +1031,13 @@ async fn data_cmd(ctx: Arc<Ctx>, cmd: Cmd) {
                 let d = list_devices(&ctx).await?;
                 ctx.emit(Event::Devices(d));
             }
-            Cmd::LoadLibrary => load_library(&ctx, epoch).await,
+            Cmd::LoadLibrary => {
+                // Last time's is there at once, and good enough for a while.
+                let old = recall(&ctx, "library");
+                let age = old.as_ref().and_then(|k| k.mark.parse::<i64>().ok()).map_or(i64::MAX, |t| now_secs() - t);
+                if let Some(k) = old { ctx.emit(Event::Library(k.items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())); }
+                if !(0..1800).contains(&age) { load_library(&ctx, epoch).await; }
+            }
             Cmd::LoadTracks(collection) => {
                 let tracks = match load_tracks(&ctx, &collection).await {
                     Ok(t) => t,
@@ -1239,7 +1249,7 @@ async fn load_library(ctx: &Ctx, epoch: u64) {
     }
     if ctx.epoch() != epoch { return; }
     // Show playlists right away; albums and artists follow.
-    ctx.emit(Event::Library(lib.clone()));
+    if recall(ctx, "library").is_none() { ctx.emit(Event::Library(lib.clone())); }
     let top_q = [("limit", "30".to_string())];
     let (albums, followed, top) = tokio::join!(
         pages(ctx, "/me/albums", &[], 50, 6),
@@ -1262,7 +1272,7 @@ async fn load_library(ctx: &Ctx, epoch: u64) {
     if ctx.epoch() != epoch { return; }
     let limited = error.as_ref().is_some_and(|e| status_of(e) == 429);
     if limited && let Some(old) = recall(ctx, "library").map(|k| k.items.into_iter().filter_map(|v| serde_json::from_value::<Collection>(v).ok()).collect::<Vec<_>>()).filter(|o| o.len() > lib.len()) { lib = old; }
-    if error.is_none() { keep(ctx, "library", "", &lib.iter().filter_map(|c| serde_json::to_value(c).ok()).collect::<Vec<_>>()); }
+    if error.is_none() { keep(ctx, "library", &now_secs().to_string(), &lib.iter().filter_map(|c| serde_json::to_value(c).ok()).collect::<Vec<_>>()); }
     ctx.emit(Event::Library(lib));
     if let Some(e) = error { ctx.toast(format!("Part of your library didn't load: {e}")); }
 }
@@ -1575,6 +1585,41 @@ mod tests {
         assert!((25..=30).contains(&c.blocked("/search")));
         assert!(limit_words(5, false).contains("5 seconds") && limit_words(4000, true).contains("allowance") && limit_words(4000, true).contains('M'));
         assert_eq!((bucket("/me/player/queue"), bucket("/albums/1/tracks")), ("/me/player".into(), "/albums".into()));
+    }
+
+    #[tokio::test]
+    async fn a_used_up_allowance_does_not_keep_anyone_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let asked = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let (head, body) = if path == "/me" { ("429 Too Many Requests\r\nRetry-After: 64800", r#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#) }
+                    else { ("200 OK", r#"{"is_playing":true,"progress_ms":0,"item":{"type":"track","id":"1","uri":"u","name":"n","duration_ms":200000}}"#) };
+                let _ = c.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut c = ctx_for(base, host(|| false));
+        c.events = tx;
+        c.session.get_mut().as_mut().unwrap().announced = false;
+        let c = Arc::new(c);
+        let polling = tokio::spawn(poll_loop(c.clone()));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        polling.abort();
+        let got: Vec<Event> = rx.try_iter().collect();
+        assert!(got.iter().any(|e| matches!(e, Event::Toast(t) if t.contains("allowance"))));
+        assert!(got.iter().any(|e| matches!(e, Event::LoggedIn { .. })));
+        // What still works goes on working, and the rest isn't asked for again.
+        assert!(got.iter().any(|e| matches!(e, Event::Playback(p) if p.playing)));
+        assert_eq!(*asked.lock().unwrap(), ["/me", "/me/player"]);
+        assert!(get(&c, "/me", &[]).await.is_err() && asked.lock().unwrap().len() == 2);
     }
 
     #[test]
