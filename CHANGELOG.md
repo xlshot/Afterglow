@@ -2,6 +2,8 @@
 
 ## 1.1.1
 - The records on the jukebox stand in the playlist's own order again
+- Lyrics and Next Up keep their size, and each slides out of its own spot
+- The visuals move just as much when the volume is low
 
 ## 1.1.0
 - Afterglow plays music by itself: the Spotify app no longer has to be open. The first time, your browser asks you to allow it. Needs Spotify Premium

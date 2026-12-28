@@ -507,7 +507,7 @@ mod only_spotify {
         out
     }
 
-    pub fn run(tap: Arc<Tap>, quit: Arc<AtomicBool>, state: Arc<Mutex<Hearing>>, process: Arc<AtomicU32>, sounding: Arc<AtomicBool>) {
+    pub fn run(tap: Arc<Tap>, quit: Arc<AtomicBool>, state: Arc<Mutex<Hearing>>, process: Arc<AtomicU32>, (sounding, lift): (Arc<AtomicBool>, Arc<AtomicU32>)) {
         let com = unsafe { CoInitializeEx(std::ptr::null_mut(), 0) } >= 0;
         let mut failed = 0;
         // Which of our player's processes to try; moves on when one stays silent.
@@ -520,7 +520,7 @@ mod only_spotify {
                 continue;
             };
             let began = Instant::now();
-            match listen(pid, own, &process, &sounding, &tap, &quit, &state) {
+            match listen(pid, own, &process, (&sounding, &lift), &tap, &quit, &state) {
                 Ok(heard) => { failed = 0; if !heard { turn += 1; } }
                 Err(e) => {
                     log::warn!("listening to Spotify: {e}");
@@ -552,7 +552,7 @@ mod only_spotify {
     }
 
     /// Feed the tap until told to quit or Spotify closes. False if it stayed silent while music was on.
-    fn listen(pid: u32, own: u32, process: &AtomicU32, sounding: &AtomicBool, tap: &Tap, quit: &AtomicBool, state: &Mutex<Hearing>) -> anyhow::Result<bool> {
+    fn listen(pid: u32, own: u32, process: &AtomicU32, (sounding, lift): (&AtomicBool, &AtomicU32), tap: &Tap, quit: &AtomicBool, state: &Mutex<Hearing>) -> anyhow::Result<bool> {
         use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
         const RATE: usize = 48_000;
         let format = WaveFormat::new(32, 32, SampleType::Float, RATE, 2, None);
@@ -575,7 +575,8 @@ mod only_spotify {
                 tap.push(Source::Capture, RATE as f32, {
                     let mono: Vec<f32> = (0..frames).map(|_| (next() + next()) * 0.5).collect();
                     if mono.iter().any(|s| s.abs() > 1e-6) { heard = Instant::now(); *lock(state) = Hearing::Spotify; }
-                    mono.into_iter()
+                    let lift = if own != 0 { f32::from_bits(lift.load(SeqCst)) } else { 1.0 };
+                    mono.into_iter().map(move |s| (s * lift).clamp(-1.0, 1.0))
                 });
             }
             if own != 0 && !sounding.load(SeqCst) { heard = Instant::now(); }
@@ -752,6 +753,8 @@ pub struct Audio {
     process: Arc<AtomicU32>,
     /// Music should be coming out right now.
     sounding: Arc<AtomicBool>,
+    /// Makes up for that player's volume (the bits of an f32).
+    lift: Arc<AtomicU32>,
     demo: Option<(Arc<DemoShared>, JoinHandle<()>)>,
 }
 
@@ -763,7 +766,7 @@ impl Audio {
         spawn_analyzer(tap.clone(), analysis.clone(), quit.clone());
         Self {
             analysis, tap, quit,
-            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), process: Default::default(), sounding: Default::default(), demo: None,
+            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), process: Default::default(), sounding: Default::default(), lift: Default::default(), demo: None,
         }
     }
     pub fn analysis(&self) -> Analysis { lock(&self.analysis).clone() }
@@ -779,7 +782,7 @@ impl Audio {
         let quit = Arc::new(AtomicBool::new(false));
         let (tap, q) = (self.tap.clone(), quit.clone());
         #[cfg(windows)]
-        let (state, process, sounding) = (self.hearing.clone(), self.process.clone(), self.sounding.clone());
+        let (state, process, sounding) = (self.hearing.clone(), self.process.clone(), (self.sounding.clone(), self.lift.clone()));
         let work = move || {
             #[cfg(windows)]
             if what == Listen::Spotify { return only_spotify::run(tap, q, state, process, sounding); }
@@ -788,7 +791,7 @@ impl Audio {
         if let Ok(t) = std::thread::Builder::new().name("afterglow-capture".into()).spawn(work) { self.capture = Some((quit, t, what)); }
     }
     /// Listen to this process instead of the Spotify app; 0 for the app.
-    pub fn hear_process(&self, pid: u32, sounding: bool) { self.process.store(pid, SeqCst); self.sounding.store(sounding, SeqCst); }
+    pub fn hear_process(&self, pid: u32, sounding: bool, lift: f32) { self.lift.store(lift.to_bits(), SeqCst); self.process.store(pid, SeqCst); self.sounding.store(sounding, SeqCst); }
     pub fn hearing(&self) -> Hearing { *lock(&self.hearing) }
 
     /// Demo mode: play a generated synth loop (silently if no output device) and analyse it.

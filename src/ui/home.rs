@@ -43,29 +43,28 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
     if app.lyrics_big {
         lyrics_card(app, ui, middle.shrink2(vec2(16.0, 6.0)), audio, true);
     } else {
-        machine(app, ui, middle, audio);
+        // With the lyrics away, the records run on to the window's edge.
+        let open = if app.card_slide[0] > 0.0 { area.max.x } else { 0.0 };
+        machine(app, ui, middle, open, audio);
     }
     let from = super::lean::mark(ui);
-    // Each card slides out on its own; the one that stays then grows into the room.
+    // Each card slides out of its own spot, tab and all; the other stays as it is.
     let [lyrics, next] = app.card_slide.map(|s| ((s - app.side_slide) / (1.0 - app.side_slide).max(0.001)).clamp(0.0, 1.0));
-    let grow = |s: f32| ((s - 0.6) / 0.4).max(0.0);
     let away = area.max.x + 14.0 - column.min.x;
     let split = column.min.y + (column.height() * 0.58).round();
     if app.card_slide[0] < 1.0 && !app.lyrics_big {
-        let foot = split - 6.0 + (column.max.y - split + 6.0) * grow(next);
-        lyrics_card(app, ui, Rect::from_min_max(column.min, pos2(column.max.x, foot)).translate(vec2(away * lyrics, 0.0)), audio, false);
+        lyrics_card(app, ui, Rect::from_min_max(column.min, pos2(column.max.x, split - 6.0)).translate(vec2(away * lyrics, 0.0)), audio, false);
     }
     if app.card_slide[1] < 1.0 {
-        let head = split + 2.0 - (split + 2.0 - column.min.y) * grow(lyrics);
-        next_card(app, ui, Rect::from_min_max(pos2(column.min.x, head), column.max).translate(vec2(away * next, 0.0)));
+        next_card(app, ui, Rect::from_min_max(pos2(column.min.x, split + 2.0), column.max).translate(vec2(away * next, 0.0)));
     }
-    let right = column.min.x.min(area.max.x) + 1.0;
+    let right = |s: f32| (column.min.x + away * s).min(area.max.x) + 1.0;
     let gone = app.side_gone();
     // Clear of the player below.
     let low = (split + 10.0).min(area.max.y - deck::HEIGHT - TAB.y - 4.0);
     let high = (column.min.y + column.height() * 0.24).min(low - TAB.y - 10.0);
-    if side_tab(ui, right, high, ic::MICROPHONE_STAGE, gone[0], "lyrics", "H: both") { app.toggle_lyrics_card(); }
-    if side_tab(ui, right, low, ic::QUEUE, gone[1], "Next Up", "Q") { app.toggle_next_card(); }
+    if side_tab(ui, right(lyrics), high, ic::MICROPHONE_STAGE, gone[0], "lyrics", "H: both") { app.toggle_lyrics_card(); }
+    if side_tab(ui, right(next), low, ic::QUEUE, gone[1], "Next Up", "Q") { app.toggle_next_card(); }
     let lean = super::lean::Lean::new(column, false, 1.0 - app.deck_flat);
     super::lean::apply(ui, from, &lean);
     if app.drawer.is_none() { app.leans.push((lean, 24.0)); }
@@ -75,7 +74,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
 fn stacked(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
     kit::page(ui, area, "home", |ui, at, width| {
         let h = area.height().clamp(260.0, 440.0);
-        machine(app, ui, Rect::from_min_size(at, vec2(width, h)), audio);
+        machine(app, ui, Rect::from_min_size(at, vec2(width, h)), 0.0, audio);
         let mut y = at.y + h;
         lyrics_card(app, ui, Rect::from_min_size(pos2(at.x, y), vec2(width, 340.0)), audio, false);
         y += 352.0;
@@ -84,9 +83,9 @@ fn stacked(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
     });
 }
 
-fn machine(app: &mut App, ui: &mut Ui, stage: Rect, audio: &Analysis) {
+fn machine(app: &mut App, ui: &mut Ui, stage: Rect, reach: f32, audio: &Analysis) {
     // Covers at the ends slip under the cards beside them.
-    let clip = Rect::from_x_y_ranges(ui.clip_rect().min.x..=stage.max.x + 16.0, stage.y_range()).intersect(ui.clip_rect());
+    let clip = Rect::from_x_y_ranges(ui.clip_rect().min.x..=(stage.max.x + 16.0).max(reach), stage.y_range()).intersect(ui.clip_rect());
     let mut inner = ui.new_child(UiBuilder::new().max_rect(stage));
     inner.set_clip_rect(clip);
     // The panel's Flow / Pulse / React choice plays out behind the records.

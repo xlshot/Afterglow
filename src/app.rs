@@ -1105,7 +1105,7 @@ impl eframe::App for App {
         }
         if self.updater.state() == crate::update::State::Done { ctx.send_viewport_cmd(ViewportCommand::Close); }
         let here = self.pb.device.as_ref().is_some_and(|d| self.inside.device().as_ref() == Some(&d.id));
-        self.audio.hear_process(if here { self.inside.pid() } else { 0 }, self.pb.playing && self.pb.volume > 0);
+        self.audio.hear_process(if here { self.inside.pid() } else { 0 }, self.pb.playing && self.pb.volume > 0, self.inside.undo_volume());
         let audio = self.audio.analysis();
         self.energy_time += dt * if self.pb.playing { 0.6 + audio.bass * 1.6 + audio.beat * 1.2 } else { 0.25 };
 

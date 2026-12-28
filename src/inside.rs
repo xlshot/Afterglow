@@ -88,6 +88,8 @@ impl Inside {
         if let Some(l) = &mut lock(&self.running).line { let _ = l.write_all(format!("{m}\n").as_bytes()).and_then(|_| l.flush()); }
     }
     pub fn volume(&self) -> u8 { self.volume.load(SeqCst).min(100) as u8 }
+    /// What undoes the volume, so that quiet music moves the visuals as much as loud.
+    pub fn undo_volume(&self) -> f32 { (1.0 / level(self.volume()).max(1e-6)).min(3000.0) }
     /// Straight to the player, without the trip through Spotify's servers.
     pub fn set_volume(&self, percent: u8) {
         self.volume.store(percent.min(100) as u32, SeqCst);
