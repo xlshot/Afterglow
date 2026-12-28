@@ -1,5 +1,5 @@
 use crate::api::{self, Api};
-use crate::audio::{Audio, EngineStatus, Listen};
+use crate::audio::{Audio, Listen};
 use crate::gfx::{self, Shader};
 use crate::inside::{Inside, Status};
 use crate::model::*;
@@ -22,7 +22,7 @@ impl Scene {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Drawer { Queue, Devices, Fx, Sleep, Account }
+pub enum Drawer { Queue, Devices, Song, Sleep, Account }
 
 #[derive(Default)]
 pub struct Palette { pub open: bool, pub query: String, pub selected: usize, pub sent: String, pub changed: Option<Instant>, pub focus: bool }
@@ -82,6 +82,8 @@ pub struct App {
     pub side_fits: bool,
     /// How far the right-hand cards have slid away, 0 to 1.
     pub side_slide: f32,
+    /// The same for the lyrics and Next Up on their own.
+    pub card_slide: [f32; 2],
     /// Width the left sidebar has right now, on its way to the chosen one.
     pub side_width: f32,
     /// How flat the player lies, 0 (leaning) to 1.
@@ -133,9 +135,6 @@ pub struct App {
     demo_queue: Vec<Track>,
     demo_index: usize,
     demo_picks: usize,
-    engine_status: EngineStatus,
-    /// Move the music to the built-in engine as soon as Spotify lists it.
-    pub want_engine: bool,
     /// How the last try at playing on this computer went, and whether it is over.
     pub here: Option<(String, bool)>,
     last_save: Instant,
@@ -160,7 +159,6 @@ impl App {
         };
         let store = Store::load();
         let mut audio = Audio::new();
-        audio.set_fx(store.fx);
         audio.listen_to(Listen::Off);
         let mut app = Self {
             client_id_input: store.client_id.clone(),
@@ -173,8 +171,8 @@ impl App {
             scene: Scene::Home, drawer: None, palette: Palette::default(), filter: String::new(), toasts: Vec::new(), notices: Vec::new(), unread: false, autoplayed: String::new(),
             mini: false, sleep_at: None, sleep_volume: None, volume_set: None, volume_rest: 0.0, ab: (None, None),
             listened_ms: 0.0, skip_guard: Instant::now(), energy_time: 0.0, shot_pending: 0, shot: Default::default(),
-            juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
-            demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, engine_status: EngineStatus::Off, want_engine: false, here: None, last_save: Instant::now(),
+            juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, card_slide: [0.0; 2], side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
+            demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, here: None, last_save: Instant::now(),
         };
         app.start_demo();
         if dirs::config_dir().is_some_and(|d| d.join("afterglow").join("session.json").exists()) {
@@ -212,17 +210,10 @@ impl App {
     pub fn progress(&self) -> u32 {
         let mut p = self.pb.progress_ms;
         if self.pb.playing {
-            let speed = if self.playing_on_engine() { self.store.fx.speed } else { 1.0 };
-            p = p.saturating_add((self.progress_at.elapsed().as_secs_f32() * 1000.0 * speed) as u32);
+            p = p.saturating_add((self.progress_at.elapsed().as_secs_f32() * 1000.0) as u32);
         }
         p.min(self.pb.track.as_ref().map_or(0, |t| t.duration_ms))
     }
-
-    pub fn playing_on_engine(&self) -> bool {
-        matches!(&self.engine_status, EngineStatus::Ready { device_name } if self.pb.device.as_ref().is_some_and(|d| &d.name == device_name))
-    }
-
-    pub fn engine_status(&self) -> &EngineStatus { &self.engine_status }
 
     pub fn toast(&mut self, s: impl Into<String>) {
         let s = s.into();
@@ -335,6 +326,8 @@ impl App {
         self.pb = pb;
         self.progress_at = Instant::now();
         if changed {
+            // What's next begins after the song that has just begun, before Spotify gets to say so.
+            if !self.is_demo() && let Some(i) = self.pb.track.as_ref().and_then(|t| self.queue.iter().position(|q| q.id == t.id)) { self.queue.drain(..=i); }
             self.juke.asked = None;
             // A list we no longer know the place in says nothing about what's next.
             if !self.pb.track.as_ref().is_some_and(|t| self.lineup.iter().any(|x| x.id == t.id) || self.juke.picks.iter().any(|x| x.id == t.id)) && !self.is_demo() { self.lineup.clear(); }
@@ -390,14 +383,17 @@ impl App {
                     self.audio.listen_to(self.listening());
                     self.send(Cmd::LoadLibrary);
                     self.send(Cmd::LoadDevices);
-                    if self.store.use_engine { self.audio.start_engine(); }
-                    if self.store.inside { self.send(Cmd::Inside { on: true, volume: self.start_volume(), ask: false }); }
+                    if self.store.inside {
+                        // A sign-in from before this existed has to be renewed; the browser opens for that once.
+                        let ask = !std::mem::replace(&mut self.store.asked_inside, true);
+                        self.store.dirty = true;
+                        self.send(Cmd::Inside { on: true, volume: self.start_volume(), ask });
+                    }
                 }
                 Event::LoggedOut => {
                     self.play_when_loaded = None;
                     self.inside.stop();
                     if self.user.take().is_some() {
-                        self.audio.stop_engine();
                         self.audio.listen_to(Listen::Off);
                         self.open = None;
                         self.cache.clear(); self.artists.clear(); self.trail.clear(); self.removed = None; self.wanted.clear(); self.detail = false; self.search_query.clear();
@@ -424,14 +420,7 @@ impl App {
                 Event::Artist { id, artist } => { self.artists.insert(id, artist); }
                 Event::Queue(q) => self.queue = if self.pb.shuffle || self.pb.repeat == Repeat::Track { q } else { whole_queue(q, self.pb.track.as_ref(), &self.lineup) },
                 Event::Here { message, done } => { if done { self.toast(message.clone()); } self.here = Some((message, done)); }
-                Event::Devices(d) => {
-                    self.devices = d;
-                    let engine = self.devices.iter().find(|d| d.name == crate::audio::DEVICE_NAME).map(|d| (d.id.clone(), d.active));
-                    if let Some((id, active)) = engine && self.want_engine {
-                        self.want_engine = false;
-                        if !active { self.send(Cmd::Transfer { id, play: false }); }
-                    }
-                }
+                Event::Devices(d) => self.devices = d,
                 Event::Liked { uri, liked } => { self.liked.insert(uri, liked); }
                 Event::Lyrics { track_id, lyrics } => {
                     if self.pb.track.as_ref().is_some_and(|t| t.id == track_id) { self.lyrics = Some((track_id, lyrics)); }
@@ -458,14 +447,14 @@ impl App {
         self.progress_at = Instant::now();
     }
     fn plays_inside(&self, pb: &Playback) -> bool { pb.device.as_ref().is_some_and(|d| self.inside.device().as_ref() == Some(&d.id)) }
-    fn start_volume(&self) -> u8 { if self.store.volume > 0 { self.store.volume } else { 60 } }
+    fn start_volume(&self) -> u8 { if self.store.loudness > 0 { self.store.loudness } else { 50 } }
     pub fn set_volume(&mut self, v: u8) {
         self.pb.volume = v;
         self.volume_set = Some(Instant::now());
         if self.plays_inside(&self.pb) {
             self.inside.set_volume(v);
             // Falling asleep isn't a choice of volume.
-            if self.sleep_volume.is_none() && v > 0 { self.store.volume = v; self.store.dirty = true; }
+            if self.sleep_volume.is_none() && v > 0 { self.store.loudness = v; self.store.dirty = true; }
         } else { self.send(Cmd::Volume(v)); }
     }
     /// Up or down by this many percent, keeping the fraction for next time.
@@ -706,7 +695,23 @@ impl App {
     }
 
     /// Slide Home's lyrics and queue cards away, or back.
-    pub fn toggle_side(&mut self) { self.store.side_hidden = !self.store.side_hidden; self.store.dirty = true; }
+    pub fn toggle_side(&mut self) {
+        let hide = !(self.store.lyrics_hidden && self.store.next_hidden);
+        (self.store.lyrics_hidden, self.store.next_hidden, self.store.dirty) = (hide, hide, true);
+    }
+    /// Slide one of the two cards away or back.
+    pub fn toggle_lyrics_card(&mut self) {
+        // Opened out in the middle, they come back to their place first.
+        self.store.lyrics_hidden = !std::mem::take(&mut self.lyrics_big) && !self.store.lyrics_hidden;
+        self.store.dirty = true;
+    }
+    pub fn toggle_next_card(&mut self) {
+        self.store.next_hidden = !self.store.next_hidden;
+        self.store.dirty = true;
+        if !self.store.next_hidden { self.send(Cmd::LoadQueue); }
+    }
+    /// Are the lyrics, and Next Up, missing from the column on the right?
+    pub fn side_gone(&self) -> [bool; 2] { [self.store.lyrics_hidden || self.lyrics_big, self.store.next_hidden] }
 
     /// Get sound out of this computer; if nothing was on, start with the record at the front.
     pub fn play_here(&mut self) {
@@ -743,8 +748,6 @@ impl App {
     pub fn set_inside(&mut self, on: bool) {
         self.store.inside = on;
         self.store.dirty = true;
-        // Two players with one name would only get in each other's way.
-        if on && self.store.use_engine { self.store.use_engine = false; self.audio.stop_engine(); }
         self.send(Cmd::Inside { on: false, volume: 0, ask: false });
         if on { self.send(Cmd::Inside { on: true, volume: self.start_volume(), ask: true }); }
     }
@@ -768,8 +771,7 @@ impl App {
         // Home already has this list, so bring its side in or send it away instead of covering it with a copy.
         if d == Drawer::Queue && self.side_fits {
             self.drawer = None;
-            self.toggle_side();
-            if !self.store.side_hidden { self.send(Cmd::LoadQueue); }
+            self.toggle_next_card();
             return;
         }
         self.drawer = if self.drawer == Some(d) { None } else { Some(d) };
@@ -994,21 +996,6 @@ impl App {
                 if self.pb.volume.abs_diff(want) >= 6 { self.set_volume(want); }
             }
         }
-        // Engine status changes: hand playback to the new device when it comes up.
-        let st = self.audio.engine_status();
-        if st != self.engine_status {
-            match &st {
-                EngineStatus::Ready { device_name } => {
-                    self.toast(format!("Built-in engine ready: playing on “{device_name}”"));
-                    if !self.pb.playing { self.want_engine = true; }
-                    self.send(Cmd::LoadDevices);
-                    self.refresh_devices_at = Some(Instant::now() + Duration::from_secs(3));
-                }
-                EngineStatus::Failed(e) => self.toast(e.clone()),
-                _ => {}
-            }
-            self.engine_status = st;
-        }
         if self.refresh_devices_at.is_some_and(|t| Instant::now() >= t) {
             self.refresh_devices_at = None;
             self.send(Cmd::LoadDevices);
@@ -1146,7 +1133,6 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.store.save();
         self.inside.stop();
-        self.audio.stop_engine();
     }
 }
 

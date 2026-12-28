@@ -21,23 +21,21 @@ pub fn column(app: &App, area: Rect) -> Option<Rect> {
     columns(area).map(|c| c.translate(vec2((area.max.x + 14.0 - c.min.x) * app.side_slide, 0.0)))
 }
 
-/// The tab on the column's edge that slides it away and brings it back.
-fn side_tab(app: &mut App, ui: &mut Ui, column: Rect, area: Rect) {
-    let hidden = app.store.side_hidden;
-    let size = vec2(22.0, 84.0);
-    let right = column.min.x.min(area.max.x) + 1.0;
-    let r = Rect::from_min_size(pos2(right - size.x, column.min.y + column.height() * 0.30), size);
-    let resp = ui.interact(r.expand2(vec2(3.0, 4.0)), ui.scope_id().with("side-tab"), Sense::click());
+/// A tab on the column's edge that slides one card away and brings it back. True when clicked.
+fn side_tab(ui: &mut Ui, right: f32, y: f32, icon: &str, hidden: bool, name: &str, key: &str) -> bool {
+    let r = Rect::from_min_size(pos2(right - TAB.x, y), TAB);
+    let resp = ui.interact(r.expand2(vec2(3.0, 3.0)), ui.scope_id().with(("side-tab", name)), Sense::click());
     let hot = ui.ctx().animate_bool(resp.id.with("h"), resp.hovered());
     let shape = egui::CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 };
     ui.painter().rect(r, shape, theme::mix(kit::PANEL, tone(), 0.12 + 0.35 * hot), Stroke::new(1.2, theme::mix(kit::tone_edge(), kit::tone_lit(), hot)), StrokeKind::Inside);
     let arrow = if hidden { ic::CARET_LEFT } else { ic::CARET_RIGHT };
-    for (dy, glyph, s) in [(-14.0, ic::MICROPHONE_STAGE, 14.0), (14.0, arrow, 14.0)] {
-        ui.painter().text(r.center() + vec2(0.0, dy), Align2::CENTER_CENTER, glyph, theme::icon(glyph, s, false), theme::mix(MUTED, TEXT, 0.4 + 0.6 * hot));
+    for (dy, glyph) in [(-14.0, icon), (14.0, arrow)] {
+        ui.painter().text(r.center() + vec2(0.0, dy), Align2::CENTER_CENTER, glyph, theme::icon(glyph, 14.0, false), theme::mix(MUTED, TEXT, 0.4 + 0.6 * hot));
     }
-    let tip = if hidden { "Show lyrics and Next Up (H)" } else { "Hide lyrics and Next Up (H)" };
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() { app.toggle_side(); }
+    let tip = format!("{} {name} ({key})", if hidden { "Show" } else { "Hide" });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
 }
+const TAB: egui::Vec2 = vec2(22.0, 72.0);
 
 pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
     let Some(column) = column(app, ui.max_rect()) else { return stacked(app, ui, area, audio) };
@@ -48,14 +46,26 @@ pub fn draw(app: &mut App, ui: &mut Ui, area: Rect, audio: &Analysis) {
         machine(app, ui, middle, audio);
     }
     let from = super::lean::mark(ui);
-    if app.side_slide < 1.0 && app.lyrics_big {
-        next_card(app, ui, column);
-    } else if app.side_slide < 1.0 {
-        let split = column.min.y + (column.height() * 0.58).round();
-        lyrics_card(app, ui, Rect::from_min_max(column.min, pos2(column.max.x, split - 6.0)), audio, false);
-        next_card(app, ui, Rect::from_min_max(pos2(column.min.x, split + 2.0), column.max));
+    // Each card slides out on its own; the one that stays then grows into the room.
+    let [lyrics, next] = app.card_slide.map(|s| ((s - app.side_slide) / (1.0 - app.side_slide).max(0.001)).clamp(0.0, 1.0));
+    let grow = |s: f32| ((s - 0.6) / 0.4).max(0.0);
+    let away = area.max.x + 14.0 - column.min.x;
+    let split = column.min.y + (column.height() * 0.58).round();
+    if app.card_slide[0] < 1.0 && !app.lyrics_big {
+        let foot = split - 6.0 + (column.max.y - split + 6.0) * grow(next);
+        lyrics_card(app, ui, Rect::from_min_max(column.min, pos2(column.max.x, foot)).translate(vec2(away * lyrics, 0.0)), audio, false);
     }
-    side_tab(app, ui, column, area);
+    if app.card_slide[1] < 1.0 {
+        let head = split + 2.0 - (split + 2.0 - column.min.y) * grow(lyrics);
+        next_card(app, ui, Rect::from_min_max(pos2(column.min.x, head), column.max).translate(vec2(away * next, 0.0)));
+    }
+    let right = column.min.x.min(area.max.x) + 1.0;
+    let gone = app.side_gone();
+    // Clear of the player below.
+    let low = (split + 10.0).min(area.max.y - deck::HEIGHT - TAB.y - 4.0);
+    let high = (column.min.y + column.height() * 0.24).min(low - TAB.y - 10.0);
+    if side_tab(ui, right, high, ic::MICROPHONE_STAGE, gone[0], "lyrics", "H: both") { app.toggle_lyrics_card(); }
+    if side_tab(ui, right, low, ic::QUEUE, gone[1], "Next Up", "Q") { app.toggle_next_card(); }
     let lean = super::lean::Lean::new(column, false, 1.0 - app.deck_flat);
     super::lean::apply(ui, from, &lean);
     if app.drawer.is_none() { app.leans.push((lean, 24.0)); }

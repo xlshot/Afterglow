@@ -83,7 +83,7 @@ pub fn drawer_width(app: &App, full: Rect) -> f32 {
 
 /// How far down the slide-in panel reaches without covering the player.
 pub fn drawer_floor(app: &App, full: Rect) -> f32 {
-    if app.scene == Scene::Home && !app.store.side_hidden && home::columns(beside(app, full)).is_some() { full.max.y } else { panel(app, full).min.y }
+    if app.scene == Scene::Home && app.side_gone() != [true, true] && home::columns(beside(app, full)).is_some() { full.max.y } else { panel(app, full).min.y }
 }
 
 /// The empty top strip moves the window; a double click fills the screen.

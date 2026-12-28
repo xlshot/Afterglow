@@ -2,7 +2,7 @@
 <script>
 // Spotify's own web player, without a face. Talks to Afterglow in one-line messages.
 const say = m => window.ipc.postMessage(JSON.stringify(m));
-let player, volume = 0.6, waiting = [], live = false, busy = false, touched = 0, told = -1;
+let player, volume = 0.05, waiting = [], live = false, busy = false, touched = 0, told = -1;
 // One change at a time, always ending on the newest: a dragged slider asks for many.
 async function level() {
   if (busy || !live) return;
@@ -19,10 +19,10 @@ async function level() {
 setInterval(async () => {
   if (!live || busy || Date.now() - touched < 1500) return;
   const v = await player.getVolume().catch(() => null);
-  if (typeof v !== 'number' || busy || Date.now() - touched < 1500 || Math.round(v * 100) === told) return;
+  if (typeof v !== 'number' || busy || Date.now() - touched < 1500 || Math.round(v * 1000) === told) return;
   volume = v;
-  told = Math.round(v * 100);
-  say({ t: 'volume', percent: told });
+  told = Math.round(v * 1000);
+  say({ t: 'volume', level: v });
 }, 1000);
 window.fromApp = m => {
   if (m.volume != null) { volume = m.volume; touched = Date.now(); told = -1; level(); }

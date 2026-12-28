@@ -1,6 +1,6 @@
-//! Slide-in panel: queue, song lists, devices, sound lab, sleep timer, account.
+//! Slide-in panel: queue, song lists, devices, this song, sleep timer, account.
 use crate::app::{App, Drawer};
-use crate::audio::{EngineStatus, Fx, Hearing, Listen};
+use crate::audio::{Hearing, Listen};
 use crate::icons as ic;
 use crate::inside::Status;
 use crate::model::*;
@@ -24,7 +24,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect) {
     let title = match kind {
         Drawer::Queue => "Next Up".to_string(),
         Drawer::Devices => "Play on".into(),
-        Drawer::Fx => "Sound lab".into(),
+        Drawer::Song => "This song".into(),
         Drawer::Sleep => "Sleep timer".into(),
         Drawer::Account => "Spotify".into(),
     };
@@ -37,7 +37,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect) {
     match kind {
         Drawer::Queue => queue(app, ui),
         Drawer::Devices => devices(app, ui),
-        Drawer::Fx => fx(app, ui),
+        Drawer::Song => song(app, ui),
         Drawer::Sleep => sleep(app, ui),
         Drawer::Account => account(app, ui),
     }
@@ -93,7 +93,7 @@ fn song_list(app: &mut App, ui: &mut Ui, list: &[Track]) -> Option<Act> {
                 });
                 ui.separator();
                 if blocked {
-                    ui.label(RichText::new("Blocked (manage in Sound lab)").color(DIM));
+                    ui.label(RichText::new("Blocked (manage under This song)").color(DIM));
                 } else {
                     if ui.button(theme::icon_text(ic::PROHIBIT, "Never play this song")).clicked() { act = Some(Act::Block(t.clone())); ui.close(); }
                     if let Some(a) = t.artists.first() {
@@ -223,27 +223,6 @@ fn devices(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(14.0);
     ui.separator();
-    ui.label(RichText::new("Built-in sound engine").font(fb(16.0)));
-    ui.label(RichText::new("Plays music inside Afterglow, which unlocks EQ, slowed + reverb and nightcore. It is an unofficial player, and Spotify refuses it on many newer accounts.").font(f(12.0)).color(DIM));
-    let mut on = app.store.use_engine;
-    if ui.checkbox(&mut on, "Use the built-in engine").changed() {
-        app.store.use_engine = on;
-        app.store.dirty = true;
-        app.want_engine = on;
-        if on && app.store.inside { app.set_inside(false); }
-        if on { app.audio.start_engine(); } else { app.audio.stop_engine(); }
-    }
-    match app.engine_status().clone() {
-        EngineStatus::Off => {}
-        EngineStatus::SigningIn => { ui.horizontal(|ui| { ui.spinner(); ui.label("Waiting for the browser sign-in…"); }); }
-        EngineStatus::Ready { device_name } => { ui.label(format!("Ready. It is “{device_name}” in the list above.")); }
-        EngineStatus::Failed(e) => {
-            ui.label(RichText::new(e).color(Color32::from_rgb(255, 150, 130)));
-            if ui.button("Try again").clicked() { app.audio.stop_engine(); app.audio.start_engine(); }
-        }
-    }
-    ui.add_space(10.0);
-    ui.separator();
     ui.label(RichText::new("Visuals listen to").font(fb(16.0)));
     let now = app.listening();
     ui.horizontal_wrapped(|ui| {
@@ -269,41 +248,9 @@ fn devices(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new(note).font(f(12.0)).color(DIM));
 }
 
-fn fx(app: &mut App, ui: &mut Ui) {
+/// Loops, bookmarks and skips for the song that's on, and what never to play.
+fn song(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        let live = app.playing_on_engine();
-        if !live {
-            ui.label(RichText::new("These effects apply when music plays through the built-in engine (see “Play on”).").font(f(12.0)).color(Color32::from_rgb(255, 196, 120)));
-        }
-        let before = app.store.fx;
-        let mut x = before;
-        ui.horizontal_wrapped(|ui| {
-            for (name, p) in presets() {
-                if ui.selectable_label(x == p, name).clicked() { x = p; }
-            }
-        });
-        ui.add_space(8.0);
-        ui.spacing_mut().slider_width = 220.0;
-        ui.add(egui::Slider::new(&mut x.speed, 0.5..=1.5).text("Speed").fixed_decimals(2));
-        ui.add(egui::Slider::new(&mut x.reverb, 0.0..=1.0).text("Reverb").fixed_decimals(2));
-        ui.add(egui::Slider::new(&mut x.width, 0.0..=2.0).text("Stereo width").fixed_decimals(2));
-        ui.add_space(8.0);
-        ui.label(RichText::new("10-band equalizer").font(fb(14.0)));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.spacing_mut().slider_width = 120.0;
-            for (i, hz) in ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"].iter().enumerate() {
-                ui.vertical(|ui| {
-                    ui.set_width(33.0);
-                    ui.add(egui::Slider::new(&mut x.eq_db[i], -12.0..=12.0).vertical().show_value(false)).on_hover_text(format!("{hz} Hz: {:+.1} dB", x.eq_db[i]));
-                    ui.label(RichText::new(*hz).font(f(10.0)).color(DIM));
-                });
-            }
-        });
-        if x != before { app.store.fx = x; app.store.dirty = true; app.audio.set_fx(x); }
-
-        ui.separator();
-        ui.label(RichText::new("This song").font(fb(16.0)));
         if let Some(t) = app.pb.track.clone() {
             ui.horizontal(|ui| {
                 if ui.button("A–B loop (A)").clicked() { app.cycle_ab(); }
@@ -340,17 +287,6 @@ fn fx(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| { if ui.small_button(ic::X).clicked() { app.store.blocked_artists.remove(&name); app.store.dirty = true; } ui.label(format!("Artist: {name}")); });
         }
     });
-}
-
-pub fn presets() -> [(&'static str, Fx); 5] {
-    let d = Fx::default();
-    [
-        ("Flat", d),
-        ("Slowed + reverb", Fx { speed: 0.85, reverb: 0.45, ..d }),
-        ("Nightcore", Fx { speed: 1.22, ..d }),
-        ("Bass cannon", Fx { eq_db: [8.0, 7.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0], ..d }),
-        ("Concert hall", Fx { reverb: 0.35, width: 1.5, ..d }),
-    ]
 }
 
 fn sleep(app: &mut App, ui: &mut Ui) {
@@ -420,7 +356,7 @@ fn account(app: &mut App, ui: &mut Ui) {
         ui.add_space(14.0);
         ui.separator();
         ui.label(RichText::new("Keys").font(fb(16.0)));
-        for (k, v) in [("Space", "play / pause"), ("Ctrl+K", "search and commands"), ("1–4", "switch page"), ("Jukebox", "←→ flip covers, Enter queues"), ("← →", "seek 5s (Shift: previous / next)"), ("↑ ↓", "volume"), ("L", "like"), ("Q", "Next Up"), ("S", "shuffle style"), ("R", "repeat"), ("A", "A–B loop"), ("B", "bookmark"), ("H", "hide or show the lyrics side"), ("T", "tilt or flatten everything"), ("G", "big screen"), ("M", "mini player"), ("F", "full screen"), ("P", "save a picture")] {
+        for (k, v) in [("Space", "play / pause"), ("Ctrl+K", "search and commands"), ("1–4", "switch page"), ("Jukebox", "←→ flip covers, Enter queues"), ("← →", "seek 5s (Shift: previous / next)"), ("↑ ↓", "volume"), ("L", "like"), ("Q", "Next Up"), ("S", "shuffle style"), ("R", "repeat"), ("A", "A–B loop"), ("B", "bookmark"), ("H", "hide or show lyrics and Next Up"), ("T", "tilt or flatten everything"), ("G", "big screen"), ("M", "mini player"), ("F", "full screen"), ("P", "save a picture")] {
             ui.horizontal(|ui| { ui.add_sized([60.0, 16.0], egui::Label::new(RichText::new(k).font(fb(12.0)))); ui.label(RichText::new(v).font(f(12.0)).color(DIM)); });
         }
     });

@@ -219,7 +219,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
         art.painter().rect_filled(Rect::from_min_size(at(4) + vec2(-12.0, 15.0), vec2(24.0 * app.pb.volume as f32 / 100.0, 3.0)), 2, app.colors[2]);
     }
     }
-    let panels = [(ic::QUEUE, Drawer::Queue, "Next Up (Q)"), (ic::DEVICES, Drawer::Devices, "Speakers and devices"), (ic::SLIDERS_HORIZONTAL, Drawer::Fx, "Sound lab"), (ic::MOON, Drawer::Sleep, "Sleep timer")];
+    let panels = [(ic::QUEUE, Drawer::Queue, "Next Up (Q)"), (ic::DEVICES, Drawer::Devices, "Speakers and devices"), (ic::SLIDERS_HORIZONTAL, Drawer::Song, "This song: loop, bookmarks, skips"), (ic::MOON, Drawer::Sleep, "Sleep timer")];
     for (i, (icon, drawer, tip)) in panels.into_iter().enumerate() {
         let lit = app.drawer == Some(drawer);
         if tool(ui, &art, tilt, tip, at(i + 5), icon, lit, tip).clicked() { app.open_drawer(drawer); }

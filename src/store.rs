@@ -1,5 +1,4 @@
 //! Everything Afterglow remembers locally: history, blocks, bookmarks, trims, ratings, preferences.
-use crate::audio::Fx;
 use crate::model::Track;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,15 +57,16 @@ pub struct Store {
     pub lyric_offsets: BTreeMap<String, i32>,
     pub visual: usize,
     pub shuffle: Shuffle,
-    pub fx: Fx,
     pub capture: bool,
     /// Visuals hear everything the computer plays, not just Spotify.
     pub hear_all: bool,
     /// Keep going with liked songs when the queue runs out.
     #[serde(default = "yes")]
     pub autoplay: bool,
-    /// Home's right-hand cards are slid out of view.
+    /// Home's right-hand cards are slid out of view; `side_hidden` is from when they moved together.
     pub side_hidden: bool,
+    pub lyrics_hidden: bool,
+    pub next_hidden: bool,
     /// Width of the left sidebar; 0 until it has been changed.
     pub sidebar: f32,
     /// The player lies flat instead of leaning back.
@@ -76,11 +76,13 @@ pub struct Store {
     pub record_drop: bool,
     /// Minutes left alone before the big screen comes up by itself; 0 is never.
     pub big_after: u32,
-    pub use_engine: bool,
     /// Play with Spotify's web player inside this app, without the Spotify app.
+    #[serde(default = "yes")]
     pub inside: bool,
-    /// How loud that was last time, in percent; 0 for never set.
-    pub volume: u8,
+    /// The browser has been opened once to allow that.
+    pub asked_inside: bool,
+    /// Where the volume was last time, in percent; 0 for never set.
+    pub loudness: u8,
     /// Look for new versions now and then.
     #[serde(default = "yes")]
     pub updates: bool,
@@ -99,10 +101,11 @@ impl Store {
             Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
                 // Keep an unreadable file instead of overwriting it with defaults.
                 if let Some(p) = &path { let _ = std::fs::rename(p, p.with_extension("json.bad")); }
-                Store { capture: true, autoplay: true, record_drop: true, updates: true, ..Default::default() }
+                Store { capture: true, autoplay: true, record_drop: true, inside: true, updates: true, ..Default::default() }
             }),
-            None => Store { capture: true, autoplay: true, record_drop: true, updates: true, ..Default::default() },
+            None => Store { capture: true, autoplay: true, record_drop: true, inside: true, updates: true, ..Default::default() },
         };
+        if std::mem::take(&mut s.side_hidden) { (s.lyrics_hidden, s.next_hidden) = (true, true); }
         s.path = path;
         s
     }

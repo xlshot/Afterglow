@@ -1,7 +1,7 @@
-//! Audio: analysis for visuals, optional built-in Spotify Connect engine (librespot) with DSP, capture, demo synth.
+//! Audio: analysis for visuals, capture, demo synth.
 //!
 //! Threads: one analyser (~60 Hz), one per cpal stream (streams are not `Send`), one synth for demo
-//! mode, one for the engine. Everything that makes sound writes into a shared `Tap`, which the
+//! mode. Everything that makes sound writes into a shared `Tap`, which the
 //! analyser reads.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -16,7 +16,6 @@ pub const BANDS: usize = 64;
 pub const WAVE: usize = 256;
 const FFT: usize = 2048;
 const SR: f32 = 44_100.0;
-pub const DEVICE_NAME: &str = "Afterglow";
 
 #[derive(Clone)]
 pub struct Analysis {
@@ -30,19 +29,6 @@ impl Default for Analysis {
     fn default() -> Self { Self { spectrum: [0.0; BANDS], wave: [0.0; WAVE], bass: 0.0, mid: 0.0, treble: 0.0, beat: 0.0, live: false } }
 }
 
-/// Effects applied by the built-in engine only.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Debug)]
-pub struct Fx {
-    pub eq_db: [f32; 10], // 31,62,125,250,500,1k,2k,4k,8k,16k Hz, -12..12
-    pub speed: f32,       // 0.5..1.5 (resampling: pitch follows; "slowed"/"nightcore")
-    pub reverb: f32,      // 0..1 wet
-    pub width: f32,       // stereo width 0..2, 1 = unchanged
-}
-impl Default for Fx { fn default() -> Self { Self { eq_db: [0.0; 10], speed: 1.0, reverb: 0.0, width: 1.0 } } }
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum EngineStatus { Off, SigningIn, Ready { device_name: String }, Failed(String) }
-
 /// Lock that survives a panicked holder.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -50,7 +36,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.in
 
 /// Which producer owns the analyser. Higher wins while it is actively pushing.
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
-enum Source { Capture, Demo, Engine }
+enum Source { Capture, Demo }
 
 struct TapInner { buf: VecDeque<f32>, rate: f32, owner: Source, last: Option<Instant> }
 struct Tap(Mutex<TapInner>);
@@ -387,16 +373,6 @@ impl Output {
         }
     }
 
-    /// Let queued audio finish (bounded).
-    fn drain(&mut self) {
-        let end = Instant::now() + Duration::from_millis(400);
-        let mut q = lock(&self.shared.queue);
-        while self.has_device && !q.is_empty() && Instant::now() < end {
-            q = self.shared.drained.wait_timeout(q, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        q.clear();
-    }
-
     fn clear(&self) { lock(&self.shared.queue).clear(); }
 }
 
@@ -619,81 +595,7 @@ mod only_spotify {
     }
 }
 
-// ---------------------------------------------------------------------------------------- DSP
-
-const EQ_HZ: [f32; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
-
-#[derive(Clone, Copy, Default)]
-struct Biquad { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z: [[f32; 2]; 2] }
-
-impl Biquad {
-    /// RBJ peaking filter; keeps state so it can be retuned while playing.
-    fn set_peaking(&mut self, hz: f32, db: f32, rate: f32) {
-        let a = 10f32.powf(db / 40.0);
-        let w = std::f32::consts::TAU * hz.min(rate * 0.45) / rate;
-        let alpha = w.sin() / (2.0 * 1.41);
-        let a0 = 1.0 + alpha / a;
-        self.b0 = (1.0 + alpha * a) / a0;
-        self.b1 = -2.0 * w.cos() / a0;
-        self.b2 = (1.0 - alpha * a) / a0;
-        self.a1 = self.b1;
-        self.a2 = (1.0 - alpha / a) / a0;
-    }
-    #[inline]
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
-        let z = &mut self.z[ch];
-        let y = self.b0 * x + z[0];
-        z[0] = self.b1 * x - self.a1 * y + z[1];
-        z[1] = self.b2 * x - self.a2 * y;
-        if z[0].abs() < 1e-15 { z[0] = 0.0; }
-        y
-    }
-}
-
-struct Comb { buf: Vec<f32>, i: usize, store: f32 }
-impl Comb {
-    #[inline]
-    fn run(&mut self, x: f32) -> f32 {
-        let y = self.buf[self.i];
-        self.store = y * 0.7 + self.store * 0.3; // damping
-        if self.store.abs() < 1e-15 { self.store = 0.0; }
-        self.buf[self.i] = x + self.store * 0.84;
-        self.i = (self.i + 1) % self.buf.len();
-        y
-    }
-}
-struct Allpass { buf: Vec<f32>, i: usize }
-impl Allpass {
-    #[inline]
-    fn run(&mut self, x: f32) -> f32 {
-        let d = self.buf[self.i];
-        self.buf[self.i] = x + d * 0.5;
-        self.i = (self.i + 1) % self.buf.len();
-        d - x
-    }
-}
-/// Freeverb-style: 8 damped combs into 4 allpasses per channel.
-struct Reverb { combs: [Vec<Comb>; 2], alls: [Vec<Allpass>; 2] }
-impl Reverb {
-    fn new(rate: f32) -> Self {
-        let len = |n: usize| ((n as f32 * rate / SR) as usize).max(1);
-        let combs = |spread: usize| [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617].iter()
-            .map(|&n| Comb { buf: vec![0.0; len(n + spread)], i: 0, store: 0.0 }).collect();
-        let alls = |spread: usize| [556, 441, 341, 225].iter()
-            .map(|&n| Allpass { buf: vec![0.0; len(n + spread)], i: 0 }).collect();
-        Self { combs: [combs(0), combs(23)], alls: [alls(0), alls(23)] }
-    }
-    #[inline]
-    fn run(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let x = (l + r) * 0.015;
-        let mut out = [0.0f32; 2];
-        for (c, o) in out.iter_mut().enumerate() {
-            for comb in &mut self.combs[c] { *o += comb.run(x); }
-            for all in &mut self.alls[c] { *o = all.run(*o); }
-        }
-        (out[0], out[1])
-    }
-}
+// --------------------------------------------------------------------------------- demo synth
 
 /// Transparent below 0.9, asymptotic to 1.0 above.
 #[inline]
@@ -701,92 +603,6 @@ fn soft_limit(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.9 { x } else { (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x) }
 }
-
-/// 44.1 kHz stereo in, `out_rate` stereo out: EQ, width, speed/resample, reverb, limiter.
-struct Chain {
-    fx: Fx,
-    eq: [Biquad; 10],
-    preamp: f32,
-    out_rate: u32,
-    reverb: Option<Reverb>,
-    wet: f32,
-    hist: VecDeque<[f32; 2]>,
-    pos: f64, // read position between hist[1] and hist[2]
-}
-
-impl Chain {
-    fn new(out_rate: u32) -> Self {
-        let mut c = Self {
-            fx: Fx::default(), eq: Default::default(), preamp: 1.0, out_rate,
-            reverb: None, wet: 0.0, hist: VecDeque::from([[0.0; 2]; 3]), pos: 0.0,
-        };
-        c.set(Fx::default());
-        c
-    }
-
-    fn set(&mut self, fx: Fx) {
-        let finite = |v: f32, d: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
-        let fx = Fx {
-            eq_db: fx.eq_db.map(|d| finite(d, 0.0, -12.0, 12.0)),
-            speed: finite(fx.speed, 1.0, 0.5, 1.5),
-            reverb: finite(fx.reverb, 0.0, 0.0, 1.0),
-            width: finite(fx.width, 1.0, 0.0, 2.0),
-        };
-        for (i, f) in self.eq.iter_mut().enumerate() { f.set_peaking(EQ_HZ[i], fx.eq_db[i], SR); }
-        // Some headroom for boosts; the limiter catches the rest.
-        let boost = fx.eq_db.iter().copied().fold(0.0, f32::max);
-        self.preamp = 10f32.powf(-boost * 0.4 / 20.0);
-        self.fx = fx;
-    }
-
-    fn process(&mut self, input: &[f64], out_rate: u32, out: &mut Vec<f32>) {
-        out.clear();
-        if out_rate != self.out_rate { self.out_rate = out_rate; self.reverb = None; }
-        if self.fx.reverb > 0.001 && self.reverb.is_none() { self.reverb = Some(Reverb::new(out_rate as f32)); }
-        let step = self.fx.speed as f64 * SR as f64 / out_rate.max(1) as f64;
-        let flat = self.fx.eq_db.iter().all(|d| d.abs() < 0.05);
-        for frame in input.chunks_exact(2) {
-            let mut s = [frame[0] as f32, frame[1] as f32];
-            if !flat {
-                for (c, v) in s.iter_mut().enumerate() {
-                    *v *= self.preamp;
-                    for f in &mut self.eq { *v = f.run(c, *v); }
-                }
-            }
-            if self.fx.width != 1.0 {
-                let (mid, side) = ((s[0] + s[1]) * 0.5, (s[0] - s[1]) * 0.5 * self.fx.width);
-                s = [mid + side, mid - side];
-            }
-            self.hist.push_back(s);
-            while self.hist.len() > 4 { self.hist.pop_front(); }
-            // 4-point Hermite interpolation.
-            while self.pos < 1.0 {
-                let t = self.pos as f32;
-                let mut y = [0.0f32; 2];
-                for (c, v) in y.iter_mut().enumerate() {
-                    let (a, b, d, e) = (self.hist[0][c], self.hist[1][c], self.hist[2][c], self.hist[3][c]);
-                    let c1 = 0.5 * (d - a);
-                    let c2 = a - 2.5 * b + 2.0 * d - 0.5 * e;
-                    let c3 = 0.5 * (e - a) + 1.5 * (b - d);
-                    *v = ((c3 * t + c2) * t + c1) * t + b;
-                }
-                if let Some(rv) = &mut self.reverb {
-                    self.wet += (self.fx.reverb - self.wet) * 0.0005;
-                    let (wl, wr) = rv.run(y[0], y[1]);
-                    let dry = 1.0 - self.wet * 0.3;
-                    y = [y[0] * dry + wl * self.wet * 3.0, y[1] * dry + wr * self.wet * 3.0];
-                }
-                out.push(soft_limit(y[0]));
-                out.push(soft_limit(y[1]));
-                self.pos += step;
-            }
-            self.pos -= 1.0;
-        }
-        if self.fx.reverb <= 0.001 && self.wet < 0.01 { self.reverb = None; self.wet = 0.0; }
-    }
-}
-
-// --------------------------------------------------------------------------------- demo synth
 
 /// Small generative loop: kick, clap, hats, bass, pad, arpeggio over a four-chord progression.
 struct Synth { n: u64, bpm: f32, root: f32, prog: [(i32, bool); 4], pattern: u64, noise: u32, lp: f32, delay: Vec<f32>, di: usize }
@@ -924,197 +740,10 @@ fn run_demo(sh: Arc<DemoShared>, tap: Arc<Tap>) {
     }
 }
 
-// ------------------------------------------------------------------------------------- engine
-
-mod engine {
-    use super::*;
-    use librespot_connect::{ConnectConfig, Spirc};
-    use librespot_core::{Session, SessionConfig, authentication::Credentials, cache::Cache, config::DeviceType};
-    use librespot_oauth::OAuthClientBuilder;
-    use librespot_playback::audio_backend::{Sink, SinkResult};
-    use librespot_playback::config::{Bitrate, PlayerConfig};
-    use librespot_playback::convert::Converter;
-    use librespot_playback::decoder::AudioPacket;
-    use librespot_playback::mixer::{Mixer, MixerConfig, softmixer::SoftMixer};
-    use librespot_playback::player::{Player, PlayerEvent};
-
-    const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
-    const REDIRECT: &str = "http://127.0.0.1:8899/login";
-    const BLOCKED: &str = "This account can't use the built-in engine: Spotify blocks the audio keys on many newer accounts. Use remote control of your Spotify app instead.";
-
-    pub(super) struct Handle {
-        pub stop: tokio::sync::mpsc::UnboundedSender<()>,
-        pub cancelled: Arc<AtomicBool>,
-        pub thread: JoinHandle<()>,
-    }
-
-    pub(super) type Status = Arc<Mutex<(u64, EngineStatus)>>;
-
-    struct FxSink { fx: Arc<Mutex<Fx>>, tap: Arc<Tap>, chain: Chain, out: Option<Output>, buf: Vec<f32> }
-
-    // Never return an error: librespot exits the whole process on sink errors.
-    impl Sink for FxSink {
-        fn start(&mut self) -> SinkResult<()> {
-            // A device that appeared after a silent start gets picked up here.
-            if self.out.as_ref().is_none_or(|o| !o.has_device) {
-                self.out = Some(Output::new(self.tap.clone(), Source::Engine));
-            }
-            Ok(())
-        }
-        fn stop(&mut self) -> SinkResult<()> {
-            if let Some(o) = &mut self.out { o.drain(); }
-            Ok(())
-        }
-        fn write(&mut self, packet: AudioPacket, _: &mut Converter) -> SinkResult<()> {
-            let AudioPacket::Samples(samples) = packet else { return Ok(()) };
-            let fx = *lock(&self.fx);
-            if fx != self.chain.fx { self.chain.set(fx); }
-            let out = self.out.get_or_insert_with(|| Output::new(self.tap.clone(), Source::Engine));
-            self.chain.process(&samples, out.rate(), &mut self.buf);
-            out.push(&self.buf);
-            Ok(())
-        }
-    }
-
-    pub(super) fn start(status: Status, generation: u64, fx: Arc<Mutex<Fx>>, tap: Arc<Tap>) -> std::io::Result<Handle> {
-        let (stop, stop_rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let c = cancelled.clone();
-        let thread = std::thread::Builder::new().name("afterglow-engine".into()).spawn(move || {
-            let set = |s: EngineStatus| {
-                let mut g = lock(&status);
-                if g.0 == generation { g.1 = s; }
-            };
-            let result = run(&set, stop_rx, &c, fx, tap);
-            if c.load(SeqCst) { return; }
-            match result {
-                Ok(()) => set(EngineStatus::Off),
-                Err(e) => set(EngineStatus::Failed(e.to_string())),
-            }
-        })?;
-        Ok(Handle { stop, cancelled, thread })
-    }
-
-    /// Unblocks librespot-oauth's redirect listener so a cancelled sign-in frees its port.
-    pub(super) fn cancel_login() {
-        use std::io::Write;
-        if let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 8899).into(), Duration::from_millis(200)) {
-            let _ = s.write_all(b"GET /login?cancel=1 HTTP/1.1\r\n\r\n");
-        }
-    }
-
-    fn browser_login() -> anyhow::Result<Credentials> {
-        let client = OAuthClientBuilder::new(CLIENT_ID, REDIRECT, vec![
-            "streaming", "user-read-playback-state", "user-modify-playback-state", "user-read-currently-playing",
-            "user-read-private", "playlist-read-private", "playlist-read-collaborative", "user-library-read",
-        ])
-        .open_in_browser()
-        .with_custom_message("Afterglow is signed in. You can close this tab.")
-        .build()?;
-        let token = client.get_access_token().map_err(|e| anyhow::anyhow!("Spotify sign-in did not finish: {e}"))?;
-        Ok(Credentials::with_access_token(token.access_token))
-    }
-
-    fn run(
-        set: &dyn Fn(EngineStatus),
-        mut stop: tokio::sync::mpsc::UnboundedReceiver<()>,
-        cancelled: &AtomicBool,
-        fx: Arc<Mutex<Fx>>,
-        tap: Arc<Tap>,
-    ) -> anyhow::Result<()> {
-        let dir = dirs::config_dir().ok_or_else(|| anyhow::anyhow!("no config folder on this system"))?.join("afterglow").join("librespot");
-        std::fs::create_dir_all(&dir)?;
-        let cache = Cache::new(Some(&dir), Some(&dir), None, None)?;
-        let cached = cache.credentials();
-        let was_cached = cached.is_some();
-        // The OAuth client blocks, so it runs before the async runtime exists.
-        let credentials = match cached { Some(c) => c, None => browser_login()? };
-        if cancelled.load(SeqCst) { return Ok(()); }
-
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let result = rt.block_on(async {
-            let session = Session::new(SessionConfig::default(), Some(cache.clone()));
-            let mixer: Arc<dyn Mixer> = Arc::new(SoftMixer::open(MixerConfig::default())?);
-            let sink_tap = tap.clone();
-            let player = Player::new(
-                PlayerConfig { bitrate: Bitrate::Bitrate320, normalisation: true, ..Default::default() },
-                session.clone(),
-                mixer.get_soft_volume(),
-                move || Box::new(FxSink { fx, tap: sink_tap, chain: Chain::new(SR as u32), out: None, buf: Vec::new() }),
-            );
-            let mut events = player.get_player_event_channel();
-            let config = ConnectConfig {
-                name: DEVICE_NAME.into(),
-                device_type: DeviceType::Computer,
-                initial_volume: (u16::MAX as u32 * 7 / 10) as u16,
-                ..Default::default()
-            };
-            let connect = Spirc::new(config, session.clone(), credentials, player.clone(), mixer);
-            let (spirc, task) = tokio::select! {
-                _ = stop.recv() => return Ok(()),
-                r = tokio::time::timeout(Duration::from_secs(30), connect) => match r {
-                    Err(_) => anyhow::bail!("Timed out connecting to Spotify."),
-                    Ok(Err(e)) => {
-                        // A stale saved login is dropped so the next start asks again.
-                        if was_cached && e.kind == librespot_core::error::ErrorKind::PermissionDenied
-                            || e.kind == librespot_core::error::ErrorKind::Unauthenticated {
-                            let _ = std::fs::remove_file(dir.join("credentials.json"));
-                        }
-                        anyhow::bail!("Could not start the built-in engine (it needs Spotify Premium): {e}")
-                    }
-                    Ok(Ok(v)) => v,
-                },
-            };
-            set(EngineStatus::Ready { device_name: DEVICE_NAME.into() });
-            let task = tokio::spawn(task);
-
-            let mut played = false;
-            let mut unavailable = 0u32;
-            let mut deadline: Option<tokio::time::Instant> = None;
-            let mut outcome = Ok(());
-            loop {
-                let timer = async move {
-                    match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await }
-                };
-                tokio::select! {
-                    _ = stop.recv() => break,
-                    _ = timer => { outcome = Err(anyhow::anyhow!(BLOCKED)); break; }
-                    ev = events.recv() => match ev {
-                        Some(PlayerEvent::Playing { .. }) => { played = true; unavailable = 0; deadline = None; }
-                        Some(PlayerEvent::Unavailable { .. }) => {
-                            unavailable += 1;
-                            // Nothing ever played: an account-wide key refusal. After a success,
-                            // only a long run of failures counts (single tracks can be unavailable).
-                            if unavailable >= if played { 5 } else { 2 } { outcome = Err(anyhow::anyhow!(BLOCKED)); break; }
-                            if !played { deadline = Some(tokio::time::Instant::now() + Duration::from_secs(8)); }
-                        }
-                        Some(_) => {}
-                        None => { outcome = Err(anyhow::anyhow!("The audio player stopped unexpectedly.")); break; }
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                        if session.is_invalid() || task.is_finished() {
-                            outcome = Err(anyhow::anyhow!("Lost the connection to Spotify. Start the engine again."));
-                            break;
-                        }
-                    }
-                }
-            }
-            player.stop();
-            let _ = spirc.shutdown();
-            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
-            session.shutdown();
-            outcome
-        });
-        rt.shutdown_timeout(Duration::from_secs(1));
-        result
-    }
-}
-
 // --------------------------------------------------------------------------------- public API
 
 pub struct Audio {
     analysis: Arc<Mutex<Analysis>>,
-    fx: Arc<Mutex<Fx>>,
     tap: Arc<Tap>,
     quit: Arc<AtomicBool>,
     capture: Option<(Arc<AtomicBool>, JoinHandle<()>, Listen)>,
@@ -1124,9 +753,6 @@ pub struct Audio {
     /// Music should be coming out right now.
     sounding: Arc<AtomicBool>,
     demo: Option<(Arc<DemoShared>, JoinHandle<()>)>,
-    engine: Option<engine::Handle>,
-    status: engine::Status,
-    generation: u64,
 }
 
 impl Audio {
@@ -1136,40 +762,11 @@ impl Audio {
         let quit = Arc::new(AtomicBool::new(false));
         spawn_analyzer(tap.clone(), analysis.clone(), quit.clone());
         Self {
-            analysis, fx: Default::default(), tap, quit,
-            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), process: Default::default(), sounding: Default::default(), demo: None, engine: None,
-            status: Arc::new(Mutex::new((0, EngineStatus::Off))), generation: 0,
+            analysis, tap, quit,
+            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), process: Default::default(), sounding: Default::default(), demo: None,
         }
     }
     pub fn analysis(&self) -> Analysis { lock(&self.analysis).clone() }
-    pub fn set_fx(&self, fx: Fx) { *lock(&self.fx) = fx; }
-
-    /// Start the librespot Connect device named "Afterglow" (opens a browser login the first time).
-    pub fn start_engine(&mut self) {
-        if matches!(self.engine_status(), EngineStatus::SigningIn | EngineStatus::Ready { .. }) { return; }
-        self.stop_engine();
-        self.generation += 1;
-        *lock(&self.status) = (self.generation, EngineStatus::SigningIn);
-        match engine::start(self.status.clone(), self.generation, self.fx.clone(), self.tap.clone()) {
-            Ok(h) => self.engine = Some(h),
-            Err(e) => lock(&self.status).1 = EngineStatus::Failed(e.to_string()),
-        }
-    }
-
-    /// Asks the engine to disconnect; returns immediately.
-    pub fn stop_engine(&mut self) {
-        if let Some(h) = self.engine.take() {
-            let signing_in = self.engine_status() == EngineStatus::SigningIn;
-            h.cancelled.store(true, SeqCst);
-            let _ = h.stop.send(());
-            if signing_in { engine::cancel_login(); }
-        }
-        self.generation += 1;
-        *lock(&self.status) = (self.generation, EngineStatus::Off);
-    }
-
-    pub fn engine_status(&self) -> EngineStatus { lock(&self.status).1.clone() }
-
     /// Choose what the visuals hear: Spotify alone, or everything this computer plays.
     pub fn listen_to(&mut self, what: Listen) {
         if self.capture.as_ref().is_some_and(|(_, t, w)| *w == what && !t.is_finished()) { return; }
@@ -1220,18 +817,6 @@ impl Drop for Audio {
             { let _st = lock(&sh.state); sh.quit.store(true, SeqCst); sh.changed.notify_all(); }
             let _ = t.join();
         }
-        // Give the engine a moment to deregister the Connect device before the process exits.
-        let thread = self.engine.as_ref().map(|h| h.thread.thread().id());
-        if thread.is_some() {
-            let signing_in = self.engine_status() == EngineStatus::SigningIn;
-            if let Some(h) = self.engine.take() {
-                h.cancelled.store(true, SeqCst);
-                let _ = h.stop.send(());
-                if signing_in { engine::cancel_login(); }
-                let end = Instant::now() + Duration::from_secs(2);
-                while !h.thread.is_finished() && Instant::now() < end { std::thread::sleep(Duration::from_millis(20)); }
-            }
-        }
         self.quit.store(true, SeqCst);
     }
 }
@@ -1252,8 +837,6 @@ mod tests {
         (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / rate).sin() * amp).collect()
     }
     fn band_of(hz: f32) -> usize { (0..BANDS).find(|&b| hz >= band_edge(b) && hz < band_edge(b + 1)).unwrap() }
-    fn rms(v: &[f32]) -> f32 { (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt() }
-    fn stereo(mono: &[f32]) -> Vec<f64> { mono.iter().flat_map(|&s| [s as f64, s as f64]).collect() }
 
     #[test]
     fn sine_lands_in_its_band_and_decays() {
@@ -1300,58 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn eq_boosts_and_cuts_the_chosen_band() {
-        let level = |fx: Fx, hz: f32| {
-            let mut c = Chain::new(SR as u32);
-            c.set(fx);
-            let mut out = Vec::new();
-            c.process(&stereo(&sine(hz, SR, 0.1, 44_100)), SR as u32, &mut out);
-            rms(&out[out.len() / 2..])
-        };
-        let mut up = Fx::default();
-        up.eq_db[5] = 12.0;
-        let db = |a: f32, b: f32| 20.0 * (a / b).log10();
-        // 12 dB boost minus 4.8 dB preamp.
-        let gain = db(level(up, 1000.0), level(Fx::default(), 1000.0));
-        assert!((6.0..8.0).contains(&gain), "{gain}");
-        assert!(db(level(up, 60.0), level(Fx::default(), 60.0)) < -3.5);
-        let mut down = Fx::default();
-        down.eq_db[5] = -12.0;
-        let cut = db(level(down, 1000.0), level(Fx::default(), 1000.0));
-        assert!((-13.0..-11.0).contains(&cut), "{cut}");
-    }
-
-    #[test]
-    fn speed_and_output_rate_change_length() {
-        let input = stereo(&sine(440.0, SR, 0.3, 44_100));
-        for (speed, rate) in [(1.0, 44_100), (0.8, 44_100), (1.25, 48_000), (1.0, 96_000)] {
-            let mut c = Chain::new(rate);
-            c.set(Fx { speed, ..Default::default() });
-            let mut total = 0;
-            let mut out = Vec::new();
-            for block in input.chunks(1024) { c.process(block, rate, &mut out); total += out.len() / 2; }
-            let want = rate as f32 / speed;
-            assert!((total as f32 - want).abs() < 8.0, "{speed} {rate}: {total} vs {want}");
-        }
-    }
-
-    #[test]
-    fn extreme_settings_stay_bounded_and_reverb_rings() {
-        let mut c = Chain::new(48_000);
-        c.set(Fx { eq_db: [12.0; 10], speed: 0.5, reverb: 1.0, width: 2.0 });
-        let mut out = Vec::new();
-        for _ in 0..20 {
-            c.process(&stereo(&sine(200.0, SR, 1.0, 4096)), 48_000, &mut out);
-            assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
-        }
-        c.process(&vec![0.0; 8192], 48_000, &mut out);
-        assert!(rms(&out) > 0.001, "no reverb tail");
-        c.set(Fx { eq_db: [f32::NAN; 10], speed: f32::NAN, reverb: f32::INFINITY, width: -5.0 });
-        c.process(&vec![0.0; 1024], 48_000, &mut out);
-        assert!(out.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
     fn synth_seed_changes_tempo_or_key() {
         let all: std::collections::HashSet<(u32, u32)> =
             (0..20).map(|s| { let s = Synth::new(s); (s.bpm as u32, s.root as u32) }).collect();
@@ -1379,13 +910,11 @@ mod tests {
     }
 
     #[test]
-    fn engine_status_starts_off_and_stop_is_safe() {
+    fn listening_can_be_switched_at_will() {
         let mut a = Audio::new();
-        assert_eq!(a.engine_status(), EngineStatus::Off);
-        a.stop_engine();
         a.listen_to(Listen::Spotify);
         a.listen_to(Listen::Everything);
         a.listen_to(Listen::Off);
-        assert_eq!(a.engine_status(), EngineStatus::Off);
+        assert_eq!(a.hearing(), Hearing::Idle);
     }
 }

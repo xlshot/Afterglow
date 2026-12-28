@@ -296,7 +296,7 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
 /// Start the player inside this app and see to what it needs.
 fn start_inside(ctx: &Arc<Ctx>, volume: u8) {
     let (c, rt) = (ctx.clone(), tokio::runtime::Handle::current());
-    ctx.inside.start(volume as f32 / 100.0, move |ask| {
+    ctx.inside.start(volume, move |ask| {
         let c = c.clone();
         rt.spawn(async move {
             match ask {

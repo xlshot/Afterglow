@@ -38,8 +38,13 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
         return;
     }
     if !shot { shell::window_drag(ui, full); }
-    let slide = ui.ctx().animate_bool_with_time(eframe::egui::Id::unique("side-slide"), app.store.side_hidden, 0.35);
-    app.side_slide = slide * slide * (3.0 - 2.0 * slide);
+    let gone = app.side_gone();
+    app.card_slide = [0, 1].map(|i| {
+        let t = ui.ctx().animate_bool_with_time(eframe::egui::Id::unique(("side-slide", i)), gone[i], 0.35);
+        t * t * (3.0 - 2.0 * t)
+    });
+    // The column itself makes room only once both are leaving.
+    app.side_slide = app.card_slide[0].min(app.card_slide[1]);
     let flat = ui.ctx().animate_bool_with_time(eframe::egui::Id::unique("deck-flat"), app.store.flat_deck, 0.35);
     app.deck_flat = flat * flat * (3.0 - 2.0 * flat);
     app.side_width = ui.ctx().animate_value_with_time(eframe::egui::Id::unique("side-width"), shell::side_target(app, full), 0.1);

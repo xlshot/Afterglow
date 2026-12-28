@@ -13,16 +13,14 @@ fn commands() -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = vec![
         (ic::PLAY, "Play / pause".into()), (ic::SKIP_FORWARD, "Next song".into()), (ic::HEART, "Like this song".into()),
         (ic::SHUFFLE, "Change shuffle style".into()), (ic::PICTURE_IN_PICTURE, "Mini player".into()), (ic::CAMERA, "Save a picture".into()),
-        (ic::MOON, "Sleep timer".into()), (ic::SLIDERS_HORIZONTAL, "Sound lab".into()), (ic::DEVICES, "Devices".into()), (ic::USER, "Spotify account".into()), (ic::TELEVISION, "Big screen".into()), (ic::VINYL_RECORD, "Record drop on or off".into()),
+        (ic::MOON, "Sleep timer".into()), (ic::SLIDERS_HORIZONTAL, "This song: loop, bookmarks, skips".into()), (ic::DEVICES, "Devices".into()), (ic::USER, "Spotify account".into()), (ic::TELEVISION, "Big screen".into()), (ic::VINYL_RECORD, "Record drop on or off".into()),
     ];
     for s in Scene::NAV { v.push((ic::SPARKLE, format!("Go to {}", s.label()))); }
-    for (n, _) in super::drawer::presets() { v.push((ic::LIGHTNING, format!("Effect: {n}"))); }
     v
 }
 
 fn run(app: &mut App, ctx: &egui::Context, i: usize) {
     let scenes = 12;
-    let effects = scenes + Scene::NAV.len();
     match i {
         0 => app.toggle_play(),
         1 => app.send(Cmd::Next),
@@ -31,7 +29,7 @@ fn run(app: &mut App, ctx: &egui::Context, i: usize) {
         4 => app.toggle_mini(ctx),
         5 => app.snapshot(),
         6 => app.drawer = Some(Drawer::Sleep),
-        7 => app.drawer = Some(Drawer::Fx),
+        7 => app.drawer = Some(Drawer::Song),
         8 => { app.drawer = None; app.open_drawer(Drawer::Devices); }
         9 => app.drawer = Some(Drawer::Account),
         10 => app.big = true,
@@ -40,14 +38,7 @@ fn run(app: &mut App, ctx: &egui::Context, i: usize) {
             app.store.dirty = true;
             app.toast(if app.store.record_drop { "Record drop is on" } else { "Record drop is off" });
         }
-        i if i < effects => app.go(Scene::NAV[i - scenes]),
-        i => {
-            let fx = super::drawer::presets()[i - effects].1;
-            app.store.fx = fx;
-            app.store.dirty = true;
-            app.audio.set_fx(fx);
-            if !app.playing_on_engine() { app.drawer = Some(Drawer::Fx); }
-        }
+        i => app.go(Scene::NAV[(i - scenes).min(Scene::NAV.len() - 1)]),
     }
 }
 

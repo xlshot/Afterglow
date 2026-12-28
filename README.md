@@ -21,16 +21,11 @@ GitHub builds it, tests it and publishes it, and everyone's app offers it within
 1. Go to https://developer.spotify.com/dashboard and choose **Create app**.
 2. Add the redirect URI `http://127.0.0.1:8898/callback`, tick **Web API**, save.
 3. In Afterglow click **Connect Spotify**, paste the Client ID, and sign in.
-4. The sound comes from the official Spotify app, which Afterglow controls. If it isn't open, pressing play opens it. To play without it, tick **Play without the Spotify app** under *Speakers and devices*.
+4. Music plays inside Afterglow, through Spotify's own web player, so the Spotify app doesn't have to be open. To use the app instead, untick **Play without the Spotify app** under *Speakers and devices*.
    The player shows where the music is playing; click that line to pick another device or **Play on this computer**.
 
 The visuals listen to Spotify's sound only (Windows 10 version 2004 or newer). To have them hear everything, or nothing,
 open the devices panel and look under **Visuals listen to**.
-
-## Built-in sound engine (optional)
-**Play on → Use the built-in engine** plays music inside Afterglow using the unofficial `librespot` library.
-That unlocks EQ, slowed + reverb, nightcore and stereo width. Spotify blocks it on many newer accounts,
-and using an unofficial player may be against Spotify's terms, so it is off unless you turn it on.
 
 ## What's inside
 - Point at any song for a + that adds it to the queue, or right-click it for more, on the back of a case too.
@@ -47,10 +42,10 @@ and using an unofficial player may be against Spotify's terms, so it is off unle
 - **Big screen** (G, or the TV button): cover, lyrics and light, full screen. Move the mouse for controls, Esc to leave.
   Under Extras it can come up by itself after a while; it only does so while Afterglow is the window in use
 - **The tilted player** sits between the side cards on Home and along the bottom elsewhere: one play/pause key, seek, volume, waveform choice
-  (Flow, Pulse, React), queue, devices, sound lab, sleep timer, and a … menu for playlists, bookmarks and loops
+  (Flow, Pulse, React), queue, devices, loops and bookmarks for this song, sleep timer, and a … menu for playlists, bookmarks and loops
 - Drag the sidebar's edge to resize it, and everything in it grows as it widens (all the way in, or a double-click, leaves only icons).
   **T**, or the button on the player, switches everything between tilted and flat: player, covers, shuffle wall and side panels
-- Lyrics (synced, click a line to jump, open them out with the arrows; the tab on their edge or H slides the side away), and Next Up (Q) with autoplay,
+- Lyrics (synced, click a line to jump, open them out with the arrows; slide them away with their tab), and Next Up with autoplay and a tab of its own (Q; H hides or shows both),
   which adds one of your liked songs when the queue runs out
 - Search and Your Library, with sorting, filtering and CSV export inside any playlist
 - Playlists you own can be renamed (pencil), reordered (drag the dots) and trimmed (✕, with Undo)

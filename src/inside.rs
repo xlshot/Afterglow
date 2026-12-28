@@ -41,6 +41,12 @@ pub struct Inside {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+/// Full volume. Spotify's app evens out loud songs, its web player doesn't: at 1.0 it is far louder.
+const LOUDEST: f32 = 0.4;
+/// Ears hear in ratios, so an even slider needs a curve: halfway sounds about half as loud.
+fn level(percent: u8) -> f32 { (percent.min(100) as f32 / 100.0).powi(2) * LOUDEST }
+fn percent(level: f32) -> u8 { ((level.max(0.0) / LOUDEST).sqrt() * 100.0).round().min(100.0) as u8 }
+
 /// Plain words for what Spotify's player reports.
 fn explain(kind: &str, message: &str) -> String {
     match kind {
@@ -85,19 +91,19 @@ impl Inside {
     /// Straight to the player, without the trip through Spotify's servers.
     pub fn set_volume(&self, percent: u8) {
         self.volume.store(percent.min(100) as u32, SeqCst);
-        self.tell(json!({ "volume": percent.min(100) as f32 / 100.0 }));
+        self.tell(json!({ "volume": level(percent) }));
     }
     pub fn give_token(&self, token: &str) { self.tell(json!({ "token": token })); }
 
     /// Start the player. `ask` is called from another thread whenever it needs something.
-    pub fn start(self: &Arc<Self>, volume: f32, ask: impl Fn(Ask) + Send + 'static) {
+    pub fn start(self: &Arc<Self>, volume: u8, ask: impl Fn(Ask) + Send + 'static) {
         let Ok(exe) = std::env::current_exe() else { return self.set(Status::Failed("Afterglow can't find its own file".into())) };
         let mut cmd = Command::new(exe);
         cmd.arg(FLAG);
         self.launch(cmd, volume, ask);
     }
 
-    fn launch(self: &Arc<Self>, mut cmd: Command, volume: f32, ask: impl Fn(Ask) + Send + 'static) {
+    fn launch(self: &Arc<Self>, mut cmd: Command, volume: u8, ask: impl Fn(Ask) + Send + 'static) {
         self.stop();
         self.set(Status::Starting);
         let turn = self.turn.load(SeqCst);
@@ -116,8 +122,8 @@ impl Inside {
                 match m["t"].as_str().unwrap_or("") {
                     // The part of Edge that makes the sound isn't always a child of ours, so it says who it is.
                     "browser" => me.pid.store(m["pid"].as_u64().unwrap_or(0) as u32, SeqCst),
-                    "loaded" => me.set_volume((volume * 100.0).round() as u8),
-                    "volume" => if let Some(v) = m["percent"].as_u64() { me.volume.store(v as u32, SeqCst); },
+                    "loaded" => me.set_volume(volume),
+                    "volume" => if let Some(v) = m["level"].as_f64() { me.volume.store(percent(v as f32) as u32, SeqCst); },
                     "token" => ask(Ask::Token),
                     "ready" => {
                         let id = m["id"].as_str().unwrap_or("").to_string();
@@ -243,8 +249,8 @@ mod tests {
     #[test]
     fn the_player_gets_its_token_and_becomes_a_device() {
         let (inside, (tx, rx)) = (Arc::new(Inside::default()), mpsc::channel());
-        let script = r#"echo '{"t":"browser","pid":7}'; echo '{"t":"loaded"}'; read v; echo '{"t":"token"}'; read l; case "$l" in *secret*) echo '{"t":"ready","id":"dev1"}';; esac; echo '{"t":"error","kind":"playback","message":"x"}'; echo '{"t":"volume","percent":31}'; echo '{"t":"changed"}'; read x"#;
-        inside.launch(stand_in(script), 0.5, move |a| { let _ = tx.send(a); });
+        let script = r#"echo '{"t":"browser","pid":7}'; echo '{"t":"loaded"}'; read v; echo '{"t":"token"}'; read l; case "$l" in *secret*) echo '{"t":"ready","id":"dev1"}';; esac; echo '{"t":"error","kind":"playback","message":"x"}'; echo '{"t":"volume","level":0.1}'; echo '{"t":"changed"}'; read x"#;
+        inside.launch(stand_in(script), 50, move |a| { let _ = tx.send(a); });
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(), Ask::Token);
         assert_eq!(inside.status(), Status::Starting);
@@ -256,7 +262,7 @@ mod tests {
         assert_eq!(inside.device().as_deref(), Some("dev1"));
         assert_eq!(inside.pid(), 7);
         // Turned down elsewhere, then up here.
-        assert_eq!(inside.volume(), 31);
+        assert_eq!(inside.volume(), 50);
         inside.set_volume(80);
         assert_eq!(inside.volume(), 80);
         inside.stop();
@@ -264,10 +270,17 @@ mod tests {
     }
 
     #[test]
+    fn the_slider_is_even_and_never_blares() {
+        assert_eq!((level(0), level(100)), (0.0, LOUDEST));
+        for p in 0..=100 { assert_eq!(percent(level(p)), p); }
+        assert_eq!(percent(1.0), 100);
+    }
+
+    #[test]
     fn a_player_that_fails_says_why() {
         for (script, word) in [(r#"echo '{"t":"error","kind":"account","message":""}'; read x"#, "Premium"), ("exit 3", "stopped")] {
             let (inside, (tx, rx)) = (Arc::new(Inside::default()), mpsc::channel());
-            inside.launch(stand_in(script), 0.5, move |a| { let _ = tx.send(a); });
+            inside.launch(stand_in(script), 50, move |a| { let _ = tx.send(a); });
             let Ask::Trouble(t) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!() };
             assert!(t.contains(word), "{t}");
             assert_eq!(inside.status(), Status::Failed(t));
