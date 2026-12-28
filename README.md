@@ -21,7 +21,7 @@ GitHub builds it, tests it and publishes it, and everyone's app offers it within
 1. Go to https://developer.spotify.com/dashboard and choose **Create app**.
 2. Add the redirect URI `http://127.0.0.1:8898/callback`, tick **Web API**, save.
 3. In Afterglow click **Connect Spotify**, paste the Client ID, and sign in.
-4. The sound comes from the official Spotify app, which Afterglow controls. If it isn't open, pressing play opens it.
+4. The sound comes from the official Spotify app, which Afterglow controls. If it isn't open, pressing play opens it. To play without it, tick **Play without the Spotify app** under *Speakers and devices*.
    The player shows where the music is playing; click that line to pick another device or **Play on this computer**.
 
 The visuals listen to Spotify's sound only (Windows 10 version 2004 or newer). To have them hear everything, or nothing,

@@ -1,5 +1,6 @@
 //! Spotify Web API + auth + lyrics + artwork worker.
 //! Uses the post-February-2026 Web API shapes (`/playlists/{id}/items`, `/me/library`, search limit 10).
+use crate::inside::{self, Ask, Inside, Status};
 use crate::model::*;
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -28,12 +29,14 @@ const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 const SCOPES: &str = "user-read-playback-state user-modify-playback-state user-read-currently-playing \
 user-library-read user-library-modify playlist-read-private playlist-read-collaborative \
 playlist-modify-private playlist-modify-public user-top-read user-read-recently-played \
-user-follow-read user-follow-modify";
+user-follow-read user-follow-modify streaming user-read-email user-read-private";
+/// What playing inside Afterglow needs; sign-ins from before it existed don't have it.
+const PLAYING: &str = "streaming";
 const UA: &str = concat!("Afterglow/", env!("CARGO_PKG_VERSION"), " (desktop music player)");
 
 /// Spawns its own thread + tokio runtime. Resumes a saved session if one exists.
 /// Sends events on `events`, calling `wake` after each. Polls playback state while logged in.
-pub fn spawn(events: Sender<Event>, wake: Wake) -> Api {
+pub fn spawn(events: Sender<Event>, wake: Wake, inside: Arc<Inside>) -> Api {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::Builder::new()
         .name("spotify".into())
@@ -46,7 +49,7 @@ pub fn spawn(events: Sender<Event>, wake: Wake) -> Api {
                     return;
                 }
             };
-            rt.block_on(run(events, wake, rx));
+            rt.block_on(run(events, wake, rx, inside));
             rt.shutdown_background();
         })
         .expect("spawn spotify thread");
@@ -54,13 +57,15 @@ pub fn spawn(events: Sender<Event>, wake: Wake) -> Api {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Saved { client_id: String, refresh_token: String }
+struct Saved { client_id: String, refresh_token: String, #[serde(default)] scope: String }
 
 struct Session {
     client_id: String,
     refresh: String,
     access: String,
     expires: Instant,
+    /// What the person has allowed.
+    scope: String,
     /// LoggedIn has been sent for this session.
     announced: bool,
 }
@@ -109,6 +114,8 @@ struct Ctx {
     poll_now: Notify,
     blocked_until: StdMutex<Option<Instant>>,
     preferred: StdMutex<Option<String>>,
+    /// The player inside this app, if it is in use.
+    inside: Arc<Inside>,
     /// The signed-in user's id.
     me: StdMutex<String>,
     /// Each loaded playlist as Spotify has it: every entry's URI, and whether the app shows it
@@ -147,10 +154,10 @@ fn status_of(e: &anyhow::Error) -> u16 { e.downcast_ref::<ApiError>().map_or(0, 
 
 fn session_path() -> Option<PathBuf> { dirs::config_dir().map(|d| d.join("afterglow").join("session.json")) }
 
-fn save_session(client_id: &str, refresh: &str) -> Result<()> {
+fn save_session(client_id: &str, refresh: &str, scope: &str) -> Result<()> {
     let path = session_path().ok_or_else(|| anyhow!("no config directory"))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
-    let data = serde_json::to_vec(&Saved { client_id: client_id.into(), refresh_token: refresh.into() })?;
+    let data = serde_json::to_vec(&Saved { client_id: client_id.into(), refresh_token: refresh.into(), scope: scope.into() })?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -178,7 +185,7 @@ fn load_session() -> Option<Saved> {
 
 // ---------------------------------------------------------------- main loop
 
-async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<Cmd>, inside: Arc<Inside>) {
     let http = reqwest::Client::builder()
         .user_agent(UA)
         .connect_timeout(Duration::from_secs(8))
@@ -186,7 +193,7 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
         .build()
         .unwrap_or_default();
     let session = load_session().map(|s| Session {
-        client_id: s.client_id, refresh: s.refresh_token, access: String::new(), expires: Instant::now(), announced: false,
+        client_id: s.client_id, refresh: s.refresh_token, access: String::new(), expires: Instant::now(), scope: s.scope, announced: false,
     });
     let ctx = Arc::new(Ctx {
         base: API.into(), host: Host::this(), device_wait: Duration::from_millis(1500), http, events, wake,
@@ -195,6 +202,7 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
         poll_now: Notify::new(),
         blocked_until: StdMutex::new(None),
         preferred: StdMutex::new(None),
+        inside,
         me: Default::default(),
         entries: Default::default(),
         art_busy: Default::default(),
@@ -224,7 +232,39 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
                     }
                 }));
             }
+            Cmd::Inside { on: false, .. } => {
+                if ctx.inside.status() == Status::Asking && let Some(h) = login.take() { h.abort(); }
+                ctx.inside.stop();
+            }
+            Cmd::Inside { on: true, volume, ask } => {
+                if matches!(ctx.inside.status(), Status::Asking | Status::Starting | Status::Ready(_)) { continue; }
+                // A fresh token tells what has been allowed so far.
+                let _ = access_token(&ctx, None).await;
+                let known = ctx.session.lock().await.as_ref().map(|s| (s.client_id.clone(), s.scope.split(' ').any(|x| x == PLAYING)));
+                match known {
+                    None => {}
+                    Some((_, true)) => start_inside(&ctx, volume),
+                    // Never open the browser out of the blue.
+                    Some(_) if !ask => ctx.inside.set(Status::Failed("Spotify still needs your okay to play here.".into())),
+                    Some((client_id, false)) => {
+                        if let Some(h) = login.take() { h.abort(); let _ = h.await; }
+                        ctx.inside.set(Status::Asking);
+                        ctx.toast("Allow Afterglow to play music in your browser");
+                        let c = ctx.clone();
+                        login = Some(tokio::spawn(async move {
+                            // The sign-in there was stays as it is if this one doesn't work out.
+                            match do_login(&c, client_id).await {
+                                // The app starts the player once it hears of the new sign-in.
+                                Ok(()) => c.inside.set(Status::Off),
+                                Err(e) => c.inside.set(Status::Failed(format!("Spotify still needs your okay to play here: {e}"))),
+                            }
+                            (c.wake)();
+                        }));
+                    }
+                }
+            }
             Cmd::Logout => {
+                ctx.inside.stop();
                 if let Some(h) = login.take() { h.abort(); }
                 let mut s = ctx.session.lock().await;
                 ctx.epoch.fetch_add(1, Ordering::SeqCst);
@@ -253,6 +293,50 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
     }
 }
 
+/// Start the player inside this app and see to what it needs.
+fn start_inside(ctx: &Arc<Ctx>, volume: u8) {
+    let (c, rt) = (ctx.clone(), tokio::runtime::Handle::current());
+    ctx.inside.start(volume as f32 / 100.0, move |ask| {
+        let c = c.clone();
+        rt.spawn(async move {
+            match ask {
+                Ask::Token => match access_token(&c, None).await {
+                    Ok(t) => c.inside.give_token(&t),
+                    Err(e) => c.toast(e.to_string()),
+                },
+                Ask::Changed => c.poll_now.notify_one(),
+                Ask::Trouble(t) => c.toast(t),
+                Ask::Ready(id) => settle_inside(&c, &id).await,
+            }
+        });
+    });
+}
+
+/// The player inside is a device now: make it the one to use, unless music is on somewhere else.
+async fn settle_inside(ctx: &Ctx, id: &str) {
+    *ctx.preferred.lock().unwrap() = Some(id.to_string());
+    for _ in 0..4 {
+        let now = get(ctx, "/me/player", &[]).await.map(|v| parse_playback(&v)).unwrap_or_default();
+        if now.device.as_ref().is_some_and(|d| d.id == id || (now.playing && d.name != inside::NAME)) { break; }
+        // Spotify can take a moment to know it.
+        if api(ctx, Method::PUT, "/me/player", &[], Some(&json!({ "device_ids": [id], "play": false }))).await.is_ok() { break; }
+        tokio::time::sleep(ctx.device_wait).await;
+    }
+    ctx.poll_now.notify_one();
+}
+
+/// The player inside, waiting for it if it is just starting.
+async fn inside_device(ctx: &Ctx) -> Option<Device> {
+    for _ in 0..40 {
+        match ctx.inside.status() {
+            Status::Ready(id) => return Some(Device { id, name: inside::NAME.into(), kind: "Computer".into(), active: true, volume: 0 }),
+            Status::Starting => tokio::time::sleep(ctx.device_wait / 6).await,
+            _ => return None,
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------- auth
 
 fn random_string(n: usize) -> String {
@@ -264,7 +348,7 @@ fn random_string(n: usize) -> String {
 fn challenge(verifier: &str) -> String { URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) }
 
 #[derive(Deserialize)]
-struct TokenResponse { access_token: String, refresh_token: Option<String>, expires_in: u64 }
+struct TokenResponse { access_token: String, refresh_token: Option<String>, expires_in: u64, #[serde(default)] scope: String }
 
 async fn do_login(ctx: &Arc<Ctx>, client_id: String) -> Result<()> {
     if client_id.is_empty() { return Err(anyhow!("enter your Spotify app's Client ID")); }
@@ -302,15 +386,17 @@ async fn do_login(ctx: &Arc<Ctx>, client_id: String) -> Result<()> {
         return Err(anyhow!("token exchange rejected: {}", res.text().await.unwrap_or_default()));
     }
     let t: TokenResponse = res.json().await?;
+    // Left out when everything asked for was allowed.
+    let scope = if t.scope.is_empty() { SCOPES.to_string() } else { t.scope };
     let refresh = t.refresh_token.ok_or_else(|| anyhow!("no refresh token returned"))?;
-    if let Err(e) = save_session(&client_id, &refresh) {
+    if let Err(e) = save_session(&client_id, &refresh, &scope) {
         ctx.toast(format!("Signed in, but could not save the session: {e}"));
     }
     {
         let mut s = ctx.session.lock().await;
         ctx.epoch.fetch_add(1, Ordering::SeqCst);
         *s = Some(Session {
-            client_id, refresh, access: t.access_token,
+            client_id, refresh, scope, access: t.access_token,
             expires: Instant::now() + Duration::from_secs(t.expires_in),
             announced: false,
         });
@@ -383,10 +469,10 @@ async fn access_token(ctx: &Ctx, stale: Option<&str>) -> Result<String> {
         return Err(anyhow!("could not refresh the Spotify session ({status})"));
     }
     let t: TokenResponse = res.json().await?;
-    if let Some(r) = t.refresh_token {
-        s.refresh = r;
-        let _ = save_session(&s.client_id, &s.refresh);
-    }
+    let more = !t.scope.is_empty() && t.scope != s.scope;
+    if more { s.scope = t.scope; }
+    if let Some(r) = t.refresh_token { s.refresh = r; }
+    let _ = save_session(&s.client_id, &s.refresh, &s.scope);
     s.access = t.access_token;
     s.expires = Instant::now() + Duration::from_secs(t.expires_in);
     Ok(s.access.clone())
@@ -691,6 +777,7 @@ async fn list_devices(ctx: &Ctx) -> Result<Vec<Device>> {
 
 /// This computer's player, opening Spotify and waiting for it if it isn't listed yet.
 async fn find_here(ctx: &Ctx, say: &(dyn Fn(&str) + Sync)) -> Result<Device> {
+    if let Some(d) = inside_device(ctx).await { return Ok(d); }
     let before = list_devices(ctx).await?;
     if let Some(d) = before.iter().find(|d| ctx.host.is_me(d)) { return Ok(d.clone()); }
     say("Opening Spotify on this computer…");
@@ -814,6 +901,11 @@ async fn control(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
     // Pausing with nothing active needs no device to be woken.
     if !no_device || matches!(cmd, Cmd::Pause) { return Err(e); }
     let mut devices = list_devices(ctx).await?;
+    // Our own player may not be in Spotify's list yet.
+    if matches!(cmd, Cmd::Play | Cmd::PlayUris { .. } | Cmd::PlayIn { .. } | Cmd::PlayContext(_)) && let Some(d) = inside_device(ctx).await {
+        *ctx.preferred.lock().unwrap() = Some(d.id.clone());
+        if !devices.iter().any(|x| x.id == d.id) { devices.insert(0, d); }
+    }
     let preferred = ctx.preferred.lock().unwrap().clone();
     let chosen = |l: &[Device]| l.iter().any(|d| ctx.host.is_me(d) || d.name == "Afterglow" || Some(&d.id) == preferred.as_ref());
     if !chosen(&devices) && matches!(cmd, Cmd::Play | Cmd::PlayUris { .. } | Cmd::PlayIn { .. } | Cmd::PlayContext(_)) {
@@ -1476,8 +1568,8 @@ mod tests {
         let (tx, events) = std::sync::mpsc::channel();
         let ctx = Ctx {
             host: host(|| false), device_wait: Duration::ZERO, base: fake_spotify(there.clone()).await, http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
-            session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None),
+            session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
+            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
             me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
         };
         let list = Collection { access: Access::Full, ..pseudo(Kind::Playlist, "p", "P", "") };
@@ -1591,8 +1683,8 @@ mod tests {
         Ctx {
             host, device_wait: Duration::from_millis(2), base,
             http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
-            session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None),
+            session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
+            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
             me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
         }
     }
@@ -1613,6 +1705,12 @@ mod tests {
         let (base, _s) = fake_players(999, 0, false).await;
         let e = play_here(&ctx_for(base.clone(), host(|| true)), &song, &|_| {}).await.unwrap_err().to_string();
         assert!(e.contains("same account") && e.contains("phone"), "{e}");
+        // The player inside Afterglow comes before any app, and is used even before Spotify lists it.
+        let (base2, state) = fake_players(999, 0, true).await;
+        let c = ctx_for(base2, host(|| panic!("no need to open Spotify")));
+        c.inside.set(Status::Ready("pc".into()));
+        let name = play_here(&c, &song, &|_| {}).await;
+        assert!(state.lock().unwrap().3, "{name:?}");
         let off = Host { running: || false, ..host(|| true) };
         assert!(play_here(&ctx_for(base.clone(), off), &song, &|_| {}).await.unwrap_err().to_string().contains("didn't start"));
         assert!(play_here(&ctx_for(base, host(|| false)), &song, &|_| {}).await.unwrap_err().to_string().contains("Install"));
@@ -1652,8 +1750,8 @@ mod tests {
             (Ctx {
                 host: host(opens), device_wait: Duration::from_millis(5), base: base.clone(),
                 http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
-                session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-                epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None),
+                session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
+                epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
                 me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
             }, rx)
         };

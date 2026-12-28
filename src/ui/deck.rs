@@ -178,21 +178,24 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
 
     // Header: where you are, and the small tools.
     let narrow = inner < 640.0;
+    // The volume slider gives way to a small button only when there is truly no room.
+    let length = (inner - 382.0 - if narrow { 0.0 } else { 170.0 }).min(150.0);
+    let slider = length >= 56.0;
+    let words = if slider { (inner - 392.0 - length).min(inner * 0.4) } else { inner * 0.4 };
     if !narrow {
         let title = if app.scene == Scene::Home { "JUKEBOX".to_string() } else { app.scene.label().to_uppercase() };
-        theme::clip_text(&art, pos2(left, top + 30.0), Align2::LEFT_CENTER, &title, fb(25.0), light(accent), inner * 0.4);
+        theme::clip_text(&art, pos2(left, top + 30.0), Align2::LEFT_CENTER, &title, fb(25.0), light(accent), words);
         // Where the sound is, or why there is none; a click shows the choices.
         let (mode, alert) = app.sound_status();
         let ink = if alert { Color32::from_rgb(255, 200, 130) } else { DIM };
-        let line = theme::clip_text(&art, pos2(left, top + 55.0), Align2::LEFT_CENTER, &mode, f(14.0), ink, inner * 0.4);
+        let line = theme::clip_text(&art, pos2(left, top + 55.0), Align2::LEFT_CENTER, &mode, f(14.0), ink, words);
         let resp = ui.interact(tilt.hit(line.expand(3.0)), ui.scope_id().with("deck-sound"), Sense::click());
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Choose where to play").clicked() {
             app.open_drawer(if app.is_demo() { Drawer::Account } else { Drawer::Devices });
         }
     }
-    let step = if narrow { inner / 11.0 } else { 32.0 };
+    let step = if narrow && !slider { inner / 11.0 } else { 32.0 };
     // With the slider showing, the small volume button gives up its place.
-    let slider = inner >= 1000.0;
     let at = |i: usize| pos2(right - step * (10.5 - i as f32 - if slider && i < 4 { 1.0 } else { 0.0 }), top + 40.0);
     let tip = format!("Shuffle (style: {}, S to change)", app.store.shuffle.label());
     if tool(ui, &art, tilt, "shuf", at(0), ic::SHUFFLE, app.wall, &tip).clicked() {
@@ -205,10 +208,13 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
     if tool(ui, &art, tilt, "lyrics", at(3), ic::MICROPHONE_STAGE, false, "Lyrics").clicked() { app.go(Scene::Home); app.lyrics_big = !app.lyrics_big; }
     let speaker = if app.pb.volume == 0 { ic::SPEAKER_X } else { ic::SPEAKER_HIGH };
     if !slider {
-    let vol = tool(ui, &art, tilt, "vol", at(4), speaker, false, &format!("Volume {}% (drag or scroll)", app.pb.volume));
-    let wheel = if vol.hovered() && app.drawer.is_none() { ui.ctx().input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
-    let delta = if vol.dragged() { -vol.drag_delta().y } else if wheel.abs() > 4.0 { wheel.signum() * 2.0 } else { 0.0 };
-    if delta != 0.0 { app.set_volume((app.pb.volume as f32 + delta.signum() * delta.abs().max(1.0)).clamp(0.0, 100.0) as u8); }
+    let vol = tool(ui, &art, tilt, "vol", at(4), speaker, false, &format!("Volume {}% (click, drag or scroll)", app.pb.volume));
+    egui::Popup::menu(&vol).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let mut v = app.pb.volume;
+        if ui.add(egui::Slider::new(&mut v, 0..=100).suffix("%")).changed() { app.set_volume(v); }
+    });
+    if vol.dragged() { app.nudge_volume(-vol.drag_delta().y * 0.7); }
+    scroll_volume(app, &vol);
     if vol.hovered() || vol.dragged() {
         art.painter().rect_filled(Rect::from_min_size(at(4) + vec2(-12.0, 15.0), vec2(24.0 * app.pb.volume as f32 / 100.0, 3.0)), 2, app.colors[2]);
     }
@@ -226,12 +232,13 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
 
     // A real volume slider when the header has room for it.
     if slider {
-        let line = Rect::from_min_size(pos2(right - step * 10.0 - 200.0, top + 30.0), vec2(150.0, 20.0));
+        let line = Rect::from_min_size(pos2(right - step * 10.0 - 28.0 - length, top + 30.0), vec2(length, 20.0));
         let resp = ui.interact(tilt.hit(line), ui.scope_id().with("deck-volume"), Sense::click_and_drag());
         if let Some(p) = resp.interact_pointer_pos() {
             let v = (((tilt.back(p).x - line.min.x) / line.width()).clamp(0.0, 1.0) * 100.0).round() as u8;
             if v != app.pb.volume { app.set_volume(v); }
         }
+        scroll_volume(app, &resp);
         let y = line.center().y;
         let knob = pos2(line.min.x + line.width() * app.pb.volume as f32 / 100.0, y);
         art.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(4.0, Color32::from_rgb(44, 32, 80)));
@@ -401,4 +408,11 @@ mod tests {
             }
         }
     }
+}
+
+/// One notch of the wheel is about five percent.
+fn scroll_volume(app: &mut App, over: &egui::Response) {
+    if !over.hovered() || app.drawer.is_some() { return; }
+    let y = over.ctx.input(|i| i.smooth_scroll_delta().y);
+    if y != 0.0 { app.nudge_volume(y * 0.06); }
 }

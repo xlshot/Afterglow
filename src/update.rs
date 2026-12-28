@@ -33,12 +33,17 @@ pub enum State {
 #[derive(Clone, Default)]
 pub struct Updater { state: Arc<Mutex<State>> }
 
+/// A test version (1.2.0-test1) comes before the real one (1.2.0).
+fn here_number(v: &str) -> Option<([u32; 3], bool)> {
+    let (n, test) = v.split_once('-').map_or((v, false), |(n, _)| (n, true));
+    Some((number(n)?, !test))
+}
 fn number(v: &str) -> Option<[u32; 3]> {
     let mut parts = v.trim().trim_start_matches('v').split('.');
     let out = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next().unwrap_or("0").parse().ok()?];
     parts.next().is_none().then_some(out)
 }
-fn newer(there: &str, here: &str) -> bool { matches!((number(there), number(here)), (Some(a), Some(b)) if a > b) }
+fn newer(there: &str, here: &str) -> bool { matches!((number(there), here_number(here)), (Some(a), Some(b)) if (a, true) > b) }
 
 /// What a GitHub release has to offer over `here`. Nothing without a fingerprint to check it by.
 fn offer(v: &Value, here: &str, from: &str) -> Option<Offer> {
@@ -166,7 +171,8 @@ mod tests {
     fn versions_compare_by_number() {
         assert!(newer("1.10.0", "1.9.3") && newer("v2.0", "1.9.9") && newer("1.0.1", "1.0.0"));
         assert!(!newer("1.0.0", "1.0.0") && !newer("0.9", "1.0.0") && !newer("banana", "1.0.0") && !newer("1.2.3.4", "1.0.0"));
-        assert!(number(VERSION).is_some());
+        assert!(newer("1.1.0", "1.1.0-test1") && newer("1.1.1", "1.1.0-test1") && !newer("1.0.9", "1.1.0-test1") && !newer("1.2.0-test1", "1.0.0"));
+        assert!(here_number(VERSION).is_some());
     }
 
     fn release(tag: &str, url: &str, digest: &str, size: usize) -> Value {

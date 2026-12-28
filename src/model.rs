@@ -94,6 +94,8 @@ pub enum Cmd {
     /// Play these track URIs, starting at index `start` (on `active` device, or the preferred one).
     PlayUris { uris: Vec<String>, start: usize },
     /// Play a playlist/album/artist context URI.
+    /// Turn playing without the Spotify app on or off. `ask` may open the browser for permission.
+    Inside { on: bool, volume: u8, ask: bool },
     PlayContext(String),
     /// Go to a song of a playlist or album and carry on from there.
     PlayIn { context: String, uri: String },

@@ -5,6 +5,7 @@ mod audio;
 mod demo;
 mod gfx;
 mod icons;
+mod inside;
 mod model;
 mod store;
 mod theme;
@@ -15,6 +16,7 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if std::env::args().nth(1).as_deref() == Some(inside::FLAG) { inside::run_player(); return Ok(()); }
     update::tidy();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
     let options = eframe::NativeOptions {

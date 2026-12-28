@@ -56,6 +56,21 @@ jobs:
           $exe = "$env:LOCALAPPDATA\Programs\Afterglow\Afterglow.exe"
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash Afterglow.exe).Hash) { throw "Setup didn't install the file that was built" }
           if ((Get-Item $exe).VersionInfo.ProductVersion -notlike "${{ steps.v.outputs.version }}*") { throw "The program shows the wrong version" }
+      - name: See that the player inside starts
+        if: steps.v.outputs.fresh == 'true'
+        run: |
+          $i = [System.Diagnostics.ProcessStartInfo]::new("$env:LOCALAPPDATA\Programs\Afterglow\Afterglow.exe", "--player")
+          $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true; $i.UseShellExecute = $false
+          $p = [System.Diagnostics.Process]::Start($i)
+          $out = $p.StandardOutput.ReadToEndAsync()
+          Start-Sleep 25
+          $p.StandardInput.WriteLine('{"volume":0.5}')
+          $p.StandardInput.WriteLine('{"token":"not-a-real-one"}')
+          Start-Sleep 15
+          $p.StandardInput.Close()
+          if (-not $p.WaitForExit(15000)) { $p.Kill(); throw "The player didn't close with the app" }
+          $out.Result
+          foreach ($t in 'browser', 'loaded', 'token') { if ($out.Result -notmatch ('"t":"' + $t + '"') -and $out.Result -notmatch ('"t": "' + $t + '"')) { throw "The player never said '$t'" } }
       - name: Publish
         if: steps.v.outputs.fresh == 'true'
         run: |

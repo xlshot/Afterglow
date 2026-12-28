@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><title>Afterglow</title>
+<script>
+// Spotify's own web player, without a face. Talks to Afterglow in one-line messages.
+const say = m => window.ipc.postMessage(JSON.stringify(m));
+let player, volume = 0.6, waiting = [], live = false, busy = false, touched = 0, told = -1;
+// One change at a time, always ending on the newest: a dragged slider asks for many.
+async function level() {
+  if (busy || !live) return;
+  busy = true;
+  let v;
+  do {
+    v = volume;
+    await Promise.race([player.setVolume(v), new Promise(r => setTimeout(r, 500))]).catch(() => {});
+  } while (v !== volume);
+  touched = Date.now();
+  busy = false;
+}
+// Turned up or down from a phone, say.
+setInterval(async () => {
+  if (!live || busy || Date.now() - touched < 1500) return;
+  const v = await player.getVolume().catch(() => null);
+  if (typeof v !== 'number' || busy || Date.now() - touched < 1500 || Math.round(v * 100) === told) return;
+  volume = v;
+  told = Math.round(v * 100);
+  say({ t: 'volume', percent: told });
+}, 1000);
+window.fromApp = m => {
+  if (m.volume != null) { volume = m.volume; touched = Date.now(); told = -1; level(); }
+  if (m.token) { const w = waiting; waiting = []; w.forEach(f => f(m.token)); }
+};
+(window.early || []).forEach(window.fromApp);
+async function protectedSound() {
+  const found = [];
+  for (const k of ['com.widevine.alpha', 'com.microsoft.playready.recommendation', 'com.microsoft.playready']) {
+    try {
+      await navigator.requestMediaKeySystemAccess(k, [{ initDataTypes: ['cenc'], audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]);
+      found.push(k);
+    } catch (e) {}
+  }
+  say({ t: 'keys', found, secure: window.isSecureContext });
+}
+window.onSpotifyWebPlaybackSDKReady = () => {
+  say({ t: 'loaded' });
+  protectedSound();
+  player = new Spotify.Player({ name: 'Afterglow', volume, getOAuthToken: f => { waiting.push(f); say({ t: 'token' }); } });
+  player.addListener('ready', e => { live = true; level(); say({ t: 'ready', id: e.device_id }); });
+  player.addListener('not_ready', () => say({ t: 'gone' }));
+  player.addListener('player_state_changed', () => say({ t: 'changed' }));
+  player.addListener('autoplay_failed', () => say({ t: 'error', kind: 'autoplay', message: '' }));
+  for (const kind of ['initialization', 'authentication', 'account', 'playback'])
+    player.addListener(kind + '_error', e => say({ t: 'error', kind, message: String(e && e.message || '') }));
+  player.connect().then(ok => ok || say({ t: 'error', kind: 'connect', message: '' }));
+};
+</script>
+<script src="https://sdk.scdn.co/spotify-player.js" onerror="say({t:'error',kind:'offline',message:''})"></script>

@@ -1,6 +1,7 @@
 use crate::api::{self, Api};
 use crate::audio::{Audio, EngineStatus, Listen};
 use crate::gfx::{self, Shader};
+use crate::inside::{Inside, Status};
 use crate::model::*;
 use crate::store::Store;
 use crate::{demo, theme, ui as views};
@@ -63,6 +64,9 @@ pub struct App {
     pub mini: bool,
     pub sleep_at: Option<Instant>,
     sleep_volume: Option<u8>,
+    volume_set: Option<Instant>,
+    /// The part of a percent that a slow drag or scroll hasn't added up to yet.
+    pub volume_rest: f32,
     pub ab: (Option<u32>, Option<u32>),
     listened_ms: f32,
     skip_guard: Instant,
@@ -82,6 +86,8 @@ pub struct App {
     pub side_width: f32,
     /// How flat the player lies, 0 (leaning) to 1.
     pub deck_flat: f32,
+    /// Spotify's own player running inside this app.
+    pub inside: Arc<Inside>,
     /// Panels leaning in this frame, and how far past their sides they still catch the pointer.
     pub leans: Vec<(views::lean::Lean, f32)>,
     /// The whole list last sent to play. Spotify itself only tells the next twenty.
@@ -146,22 +152,26 @@ impl App {
         };
         if let Some(e) = &shader_error { log::error!("shader: {e}"); }
         let (tx, events) = channel();
+        let inside: Arc<Inside> = Default::default();
         let ctx = cc.egui_ctx.clone();
-        let api = api::spawn(tx, Arc::new(move || ctx.request_repaint()));
+        let api = {
+            let inside = inside.clone();
+            api::spawn(tx, Arc::new(move || ctx.request_repaint()), inside)
+        };
         let store = Store::load();
         let mut audio = Audio::new();
         audio.set_fx(store.fx);
         audio.listen_to(Listen::Off);
         let mut app = Self {
             client_id_input: store.client_id.clone(),
-            store, api, events, audio, shader,
+            store, api, inside, events, audio, shader,
             user: None, pb: Playback::default(), progress_at: Instant::now(),
             library: demo::library(), open: None, loading: None, play_when_loaded: None, refresh_devices_at: None, queue: Vec::new(), devices: Vec::new(),
             results: Default::default(), lyrics: None, liked: HashMap::new(), art: HashMap::new(),
             art_requested: HashSet::new(),
             colors: [Color32::from_rgb(150, 90, 255), Color32::from_rgb(255, 70, 160), Color32::from_rgb(40, 210, 255)],
             scene: Scene::Home, drawer: None, palette: Palette::default(), filter: String::new(), toasts: Vec::new(), notices: Vec::new(), unread: false, autoplayed: String::new(),
-            mini: false, sleep_at: None, sleep_volume: None, ab: (None, None),
+            mini: false, sleep_at: None, sleep_volume: None, volume_set: None, volume_rest: 0.0, ab: (None, None),
             listened_ms: 0.0, skip_guard: Instant::now(), energy_time: 0.0, shot_pending: 0, shot: Default::default(),
             juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
             demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, engine_status: EngineStatus::Off, want_engine: false, here: None, last_save: Instant::now(),
@@ -320,6 +330,8 @@ impl App {
         // reports that when a card is played, since the shuffled order comes from here.
         if pb.shuffle && !self.pb.shuffle && self.wall_set.elapsed() > Duration::from_secs(6) { self.wall = true; }
         let changed = self.pb.track.as_ref().map(|t| &t.id) != pb.track.as_ref().map(|t| &t.id);
+        let theirs = if self.plays_inside(&pb) { self.inside.volume() } else { pb.volume };
+        pb.volume = settled_volume(self.pb.volume, theirs, self.volume_set.map(|t| t.elapsed()));
         self.pb = pb;
         self.progress_at = Instant::now();
         if changed {
@@ -379,9 +391,11 @@ impl App {
                     self.send(Cmd::LoadLibrary);
                     self.send(Cmd::LoadDevices);
                     if self.store.use_engine { self.audio.start_engine(); }
+                    if self.store.inside { self.send(Cmd::Inside { on: true, volume: self.start_volume(), ask: false }); }
                 }
                 Event::LoggedOut => {
                     self.play_when_loaded = None;
+                    self.inside.stop();
                     if self.user.take().is_some() {
                         self.audio.stop_engine();
                         self.audio.listen_to(Listen::Off);
@@ -443,7 +457,24 @@ impl App {
         self.pb.progress_ms = ms;
         self.progress_at = Instant::now();
     }
-    pub fn set_volume(&mut self, v: u8) { self.pb.volume = v; self.send(Cmd::Volume(v)); }
+    fn plays_inside(&self, pb: &Playback) -> bool { pb.device.as_ref().is_some_and(|d| self.inside.device().as_ref() == Some(&d.id)) }
+    fn start_volume(&self) -> u8 { if self.store.volume > 0 { self.store.volume } else { 60 } }
+    pub fn set_volume(&mut self, v: u8) {
+        self.pb.volume = v;
+        self.volume_set = Some(Instant::now());
+        if self.plays_inside(&self.pb) {
+            self.inside.set_volume(v);
+            // Falling asleep isn't a choice of volume.
+            if self.sleep_volume.is_none() && v > 0 { self.store.volume = v; self.store.dirty = true; }
+        } else { self.send(Cmd::Volume(v)); }
+    }
+    /// Up or down by this many percent, keeping the fraction for next time.
+    pub fn nudge_volume(&mut self, by: f32) {
+        let want = self.pb.volume as f32 + self.volume_rest + by;
+        let v = want.clamp(0.0, 100.0).round();
+        self.volume_rest = (want.clamp(0.0, 100.0) - v).clamp(-0.5, 0.5);
+        if v as u8 != self.pb.volume { self.set_volume(v as u8); }
+    }
 
     pub fn toggle_like(&mut self) {
         let Some(t) = self.pb.track.clone() else { return };
@@ -691,6 +722,13 @@ impl App {
     pub fn sound_status(&self) -> (String, bool) {
         if self.is_demo() { return ("Demo mode: no real songs".into(), true); }
         match &self.pb.device {
+            Some(d) if self.pb.volume > 0 && self.inside.device().as_ref() == Some(&d.id) => ("Playing right here".into(), false),
+            None if self.store.inside => match self.inside.status() {
+                Status::Asking => ("Waiting for your okay in the browser".into(), true),
+                Status::Starting => ("Getting ready to play…".into(), false),
+                Status::Failed(_) => ("Can't play here yet: see why".into(), true),
+                _ => ("Press play".into(), false),
+            },
             None => ("Press play to open Spotify".into(), true),
             Some(d) if self.pb.volume == 0 => (format!("{} is muted", d.name), true),
             Some(d) => (format!("Playing on {}", d.name), false),
@@ -699,6 +737,16 @@ impl App {
 
     pub fn listening(&self) -> Listen {
         if !self.store.capture { Listen::Off } else if self.store.hear_all { Listen::Everything } else { Listen::Spotify }
+    }
+
+    /// Play with or without the Spotify app.
+    pub fn set_inside(&mut self, on: bool) {
+        self.store.inside = on;
+        self.store.dirty = true;
+        // Two players with one name would only get in each other's way.
+        if on && self.store.use_engine { self.store.use_engine = false; self.audio.stop_engine(); }
+        self.send(Cmd::Inside { on: false, volume: 0, ask: false });
+        if on { self.send(Cmd::Inside { on: true, volume: self.start_volume(), ask: true }); }
     }
 
     pub fn on_wall(&self) -> bool { self.wall && !self.peek }
@@ -999,9 +1047,20 @@ fn whole_queue(mut q: Vec<Track>, now: Option<&Track>, lineup: &[Track]) -> Vec<
     q
 }
 
+/// Spotify goes on reporting the old volume for a while after a change; don't jump back to it.
+fn settled_volume(ours: u8, theirs: u8, since: Option<Duration>) -> u8 {
+    if since.is_some_and(|t| t < Duration::from_secs(4)) { ours } else { theirs }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_volume_stays_where_it_was_put() {
+        assert_eq!(settled_volume(80, 55, Some(Duration::from_secs(1))), 80);
+        assert_eq!(settled_volume(80, 55, Some(Duration::from_secs(9))), 55);
+        assert_eq!(settled_volume(80, 55, None), 55);
+    }
     #[test]
     fn next_up_shows_the_rest_of_the_list() {
         let list: Vec<Track> = (0..60).map(|i| Track { id: format!("s{i}"), ..Default::default() }).collect();
@@ -1058,6 +1117,8 @@ impl eframe::App for App {
             self.updater.check(false);
         }
         if self.updater.state() == crate::update::State::Done { ctx.send_viewport_cmd(ViewportCommand::Close); }
+        let here = self.pb.device.as_ref().is_some_and(|d| self.inside.device().as_ref() == Some(&d.id));
+        self.audio.hear_process(if here { self.inside.pid() } else { 0 }, self.pb.playing && self.pb.volume > 0);
         let audio = self.audio.analysis();
         self.energy_time += dt * if self.pb.playing { 0.6 + audio.bass * 1.6 + audio.beat * 1.2 } else { 0.25 };
 
@@ -1084,6 +1145,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.store.save();
+        self.inside.stop();
         self.audio.stop_engine();
     }
 }

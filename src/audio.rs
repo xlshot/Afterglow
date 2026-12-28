@@ -471,13 +471,25 @@ pub enum Listen { Off, Spotify, Everything }
 /// How listening to Spotify alone is going.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(not(windows), allow(dead_code))]
-pub enum Hearing { Idle, Spotify, Unable }
+pub enum Hearing { Idle, Spotify, Silent, Unable }
 
 /// The process that started all the others called `Spotify.exe`: (id, parent, name).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn main_process(all: &[(u32, u32, String)]) -> Option<u32> {
     let ours: Vec<_> = all.iter().filter(|p| p.2.eq_ignore_ascii_case("spotify.exe")).collect();
     ours.iter().find(|p| !ours.iter().any(|q| q.0 == p.1 && q.0 != p.0)).map(|p| p.0)
+}
+
+/// A process and everything it started, directly or not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn family(all: &[(u32, u32, String)], root: u32) -> Vec<u32> {
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        for p in all { if p.1 == out[i] && !out.contains(&p.0) { out.push(p.0); } }
+        i += 1;
+    }
+    out
 }
 
 /// Listening to one program's sound and nothing else (Windows 10 version 2004 or newer).
@@ -519,22 +531,26 @@ mod only_spotify {
         out
     }
 
-    pub fn run(tap: Arc<Tap>, quit: Arc<AtomicBool>, state: Arc<Mutex<Hearing>>) {
+    pub fn run(tap: Arc<Tap>, quit: Arc<AtomicBool>, state: Arc<Mutex<Hearing>>, process: Arc<AtomicU32>, sounding: Arc<AtomicBool>) {
         let com = unsafe { CoInitializeEx(std::ptr::null_mut(), 0) } >= 0;
         let mut failed = 0;
+        // Which of our player's processes to try; moves on when one stays silent.
+        let mut turn = 0;
         while !quit.load(SeqCst) {
-            let Some(pid) = main_process(&processes()) else {
+            let own = process.load(SeqCst);
+            let Some(pid) = (own != 0).then(|| { let all = voices(own); all[turn % all.len()] }).or_else(|| main_process(&processes())) else {
                 *lock(&state) = Hearing::Idle;
-                std::thread::park_timeout(Duration::from_secs(2));
+                for _ in 0..8 { if process.load(SeqCst) == 0 && !quit.load(SeqCst) { std::thread::park_timeout(Duration::from_millis(250)); } }
                 continue;
             };
             let began = Instant::now();
-            match listen(pid, &tap, &quit, &state) {
-                Ok(()) => failed = 0,
+            match listen(pid, own, &process, &sounding, &tap, &quit, &state) {
+                Ok(heard) => { failed = 0; if !heard { turn += 1; } }
                 Err(e) => {
                     log::warn!("listening to Spotify: {e}");
                     // Trouble in the middle of things starts the count again; trouble at once doesn't.
                     failed = if began.elapsed() > Duration::from_secs(20) { 1 } else { failed + 1 };
+                    turn += 1;
                     if failed >= 4 { *lock(&state) = Hearing::Unable; break; }
                     std::thread::park_timeout(Duration::from_secs(1));
                 }
@@ -543,8 +559,24 @@ mod only_spotify {
         if com { unsafe { CoUninitialize() } }
     }
 
-    /// Feed the tap until told to quit or Spotify closes.
-    fn listen(pid: u32, tap: &Tap, quit: &AtomicBool, state: &Mutex<Hearing>) -> anyhow::Result<()> {
+    /// Our player's main process, then each of its processes that has a sound channel open.
+    fn voices(own: u32) -> Vec<u32> {
+        let mut out = vec![own];
+        let family = family(&processes(), own);
+        let mut look = || -> anyhow::Result<()> {
+            for device in &wasapi::DeviceEnumerator::new()?.get_device_collection(wasapi::Direction::Render)? {
+                for session in &device?.get_iaudiosessionmanager()?.get_audiosessionenumerator()? {
+                    if let Ok(pid) = session?.get_process_id() && family.contains(&pid) && !out.contains(&pid) { out.push(pid); }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = look() { log::warn!("sound channels: {e}"); }
+        out
+    }
+
+    /// Feed the tap until told to quit or Spotify closes. False if it stayed silent while music was on.
+    fn listen(pid: u32, own: u32, process: &AtomicU32, sounding: &AtomicBool, tap: &Tap, quit: &AtomicBool, state: &Mutex<Hearing>) -> anyhow::Result<bool> {
         use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
         const RATE: usize = 48_000;
         let format = WaveFormat::new(32, 32, SampleType::Float, RATE, 2, None);
@@ -553,7 +585,8 @@ mod only_spotify {
         let ready = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
         client.start_stream()?;
-        *lock(state) = Hearing::Spotify;
+        if own == 0 { *lock(state) = Hearing::Spotify; }
+        let mut heard = Instant::now();
         let mut bytes: VecDeque<u8> = VecDeque::new();
         let mut looked = Instant::now();
         while !quit.load(SeqCst) {
@@ -563,15 +596,26 @@ mod only_spotify {
             let frames = bytes.len() / 8;
             if frames > 0 {
                 let mut next = || f32::from_le_bytes(std::array::from_fn(|_| bytes.pop_front().unwrap_or(0)));
-                tap.push(Source::Capture, RATE as f32, (0..frames).map(|_| (next() + next()) * 0.5).collect::<Vec<_>>().into_iter());
+                tap.push(Source::Capture, RATE as f32, {
+                    let mono: Vec<f32> = (0..frames).map(|_| (next() + next()) * 0.5).collect();
+                    if mono.iter().any(|s| s.abs() > 1e-6) { heard = Instant::now(); *lock(state) = Hearing::Spotify; }
+                    mono.into_iter()
+                });
             }
-            if looked.elapsed() > Duration::from_secs(3) {
+            if own != 0 && !sounding.load(SeqCst) { heard = Instant::now(); }
+            if own != 0 && heard.elapsed() > Duration::from_secs(4) {
+                *lock(state) = Hearing::Silent;
+                let _ = client.stop_stream();
+                return Ok(false);
+            }
+            if process.load(SeqCst) != own { break; }
+            if own == 0 && looked.elapsed() > Duration::from_secs(3) {
                 looked = Instant::now();
                 if main_process(&processes()) != Some(pid) { break; }
             }
         }
         let _ = client.stop_stream();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1075,6 +1119,10 @@ pub struct Audio {
     quit: Arc<AtomicBool>,
     capture: Option<(Arc<AtomicBool>, JoinHandle<()>, Listen)>,
     hearing: Arc<Mutex<Hearing>>,
+    /// The player inside this app, when that is what's playing; else 0.
+    process: Arc<AtomicU32>,
+    /// Music should be coming out right now.
+    sounding: Arc<AtomicBool>,
     demo: Option<(Arc<DemoShared>, JoinHandle<()>)>,
     engine: Option<engine::Handle>,
     status: engine::Status,
@@ -1089,7 +1137,7 @@ impl Audio {
         spawn_analyzer(tap.clone(), analysis.clone(), quit.clone());
         Self {
             analysis, fx: Default::default(), tap, quit,
-            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), demo: None, engine: None,
+            capture: None, hearing: Arc::new(Mutex::new(Hearing::Idle)), process: Default::default(), sounding: Default::default(), demo: None, engine: None,
             status: Arc::new(Mutex::new((0, EngineStatus::Off))), generation: 0,
         }
     }
@@ -1134,14 +1182,16 @@ impl Audio {
         let quit = Arc::new(AtomicBool::new(false));
         let (tap, q) = (self.tap.clone(), quit.clone());
         #[cfg(windows)]
-        let state = self.hearing.clone();
+        let (state, process, sounding) = (self.hearing.clone(), self.process.clone(), self.sounding.clone());
         let work = move || {
             #[cfg(windows)]
-            if what == Listen::Spotify { return only_spotify::run(tap, q, state); }
+            if what == Listen::Spotify { return only_spotify::run(tap, q, state, process, sounding); }
             run_capture(tap, q)
         };
         if let Ok(t) = std::thread::Builder::new().name("afterglow-capture".into()).spawn(work) { self.capture = Some((quit, t, what)); }
     }
+    /// Listen to this process instead of the Spotify app; 0 for the app.
+    pub fn hear_process(&self, pid: u32, sounding: bool) { self.process.store(pid, SeqCst); self.sounding.store(sounding, SeqCst); }
     pub fn hearing(&self) -> Hearing { *lock(&self.hearing) }
 
     /// Demo mode: play a generated synth loop (silently if no output device) and analyse it.
@@ -1191,6 +1241,12 @@ impl Drop for Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_and_its_children() {
+        let p = |a, b| (a, b, String::new());
+        assert_eq!(family(&[p(3, 2), p(2, 1), p(9, 8), p(1, 1), p(4, 1)], 1), [1, 2, 4, 3]);
+    }
 
     fn sine(hz: f32, rate: f32, amp: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / rate).sin() * amp).collect()

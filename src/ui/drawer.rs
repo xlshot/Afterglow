@@ -2,6 +2,7 @@
 use crate::app::{App, Drawer};
 use crate::audio::{EngineStatus, Fx, Hearing, Listen};
 use crate::icons as ic;
+use crate::inside::Status;
 use crate::model::*;
 use crate::theme::{self, TEXT, DIM, FAINT, fb, f};
 use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -184,6 +185,23 @@ fn devices(app: &mut App, ui: &mut Ui) {
         if ui.button("Connect Spotify").clicked() { app.drawer = Some(Drawer::Account); }
         return;
     }
+    ui.label(RichText::new("Play inside Afterglow").font(fb(16.0)));
+    let mut on = app.store.inside;
+    if ui.checkbox(&mut on, "Play without the Spotify app").changed() { app.set_inside(on); }
+    let bad = Color32::from_rgb(255, 150, 130);
+    match app.inside.status() {
+        _ if !app.store.inside => { ui.label(RichText::new("Uses Spotify's own web player, hidden inside Afterglow. Needs Spotify Premium.").font(f(12.0)).color(DIM)); }
+        Status::Off => {}
+        Status::Asking => { ui.horizontal(|ui| { ui.spinner(); ui.label("Say yes in your browser to let Afterglow play music"); }); }
+        Status::Starting => { ui.horizontal(|ui| { ui.spinner(); ui.label("Starting Spotify's player…"); }); }
+        Status::Ready(_) => { ui.label("Ready. Music plays right here."); }
+        Status::Failed(why) => {
+            ui.label(RichText::new(why).color(bad));
+            if ui.button("Try again").clicked() { app.set_inside(true); }
+        }
+    }
+    ui.add_space(10.0);
+    ui.separator();
     let busy = app.here.as_ref().is_some_and(|h| !h.1);
     let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::hover());
     if crate::ui::kit::button(ui, "play-here", r.shrink(2.0), "Play on this computer", !busy).clicked() && !busy { app.play_here(); }
@@ -191,7 +209,7 @@ fn devices(app: &mut App, ui: &mut Ui) {
     match &app.here {
         Some((m, false)) => { ui.horizontal(|ui| { ui.spinner(); ui.label(m); }); }
         Some((m, true)) => { ui.label(m); }
-        None => { ui.label(RichText::new("Opens Spotify here if it isn't running, and plays through it.").font(f(12.0)).color(DIM)); }
+        None => { ui.label(RichText::new(if app.store.inside { "Brings the music to this computer." } else { "Opens Spotify here if it isn't running, and plays through it." }).font(f(12.0)).color(DIM)); }
     }
     ui.add_space(10.0);
     ui.separator();
@@ -212,6 +230,7 @@ fn devices(app: &mut App, ui: &mut Ui) {
         app.store.use_engine = on;
         app.store.dirty = true;
         app.want_engine = on;
+        if on && app.store.inside { app.set_inside(false); }
         if on { app.audio.start_engine(); } else { app.audio.stop_engine(); }
     }
     match app.engine_status().clone() {
@@ -242,7 +261,8 @@ fn devices(app: &mut App, ui: &mut Ui) {
     });
     let note = match (now, app.audio.hearing()) {
         (Listen::Spotify, Hearing::Unable) => "This version of Windows can't pick out Spotify's sound. Choose Everything to have the visuals move with the music.",
-        (Listen::Spotify, Hearing::Idle) => "Waiting for Spotify to open on this computer.",
+        (Listen::Spotify, Hearing::Idle) => if app.store.inside { "Waiting for the music to start." } else { "Waiting for Spotify to open on this computer." },
+        (Listen::Spotify, Hearing::Silent) => "Can't pick out the music's sound yet. Still trying. Until then, Everything works too.",
         (Listen::Spotify, Hearing::Spotify) => "Hearing Spotify. Nothing is recorded or sent anywhere.",
         _ => "Nothing is recorded or sent anywhere.",
     };

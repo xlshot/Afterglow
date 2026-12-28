@@ -77,6 +77,10 @@ pub struct Store {
     /// Minutes left alone before the big screen comes up by itself; 0 is never.
     pub big_after: u32,
     pub use_engine: bool,
+    /// Play with Spotify's web player inside this app, without the Spotify app.
+    pub inside: bool,
+    /// How loud that was last time, in percent; 0 for never set.
+    pub volume: u8,
     /// Look for new versions now and then.
     #[serde(default = "yes")]
     pub updates: bool,
