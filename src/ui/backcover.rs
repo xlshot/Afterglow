@@ -179,7 +179,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, r: Rect, slot: usize, turn: f32, t: &Tra
         Some(i) if on_plus && play.is_none() => app.queue_track(&tracks[i]),
         Some(i) if current == Some(i) => app.toggle_play(),
         Some(i) if app.store.is_blocked(&tracks[i]) => app.toast(format!("{} is on your never-play list", tracks[i].name)),
-        Some(i) => { app.juke.stay(); app.play_list(&tracks, i); }
+        Some(i) => {
+            // From here on it is the album that plays, so it gets the jukebox to itself.
+            if app.wall { app.juke.stay(); } else { super::jukebox::put_on(app, &album); }
+            app.play_list(&tracks, i);
+        }
     }
 }
 

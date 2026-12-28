@@ -198,7 +198,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
     // With the slider showing, the small volume button gives up its place.
     let at = |i: usize| pos2(right - step * (10.5 - i as f32 - if slider && i < 4 { 1.0 } else { 0.0 }), top + 40.0);
     let tip = format!("Shuffle (style: {}, S to change)", app.store.shuffle.label());
-    if tool(ui, &art, tilt, "shuf", at(0), ic::SHUFFLE, app.wall, &tip).clicked() {
+    if tool(ui, &art, tilt, "shuf", at(0), ic::SHUFFLE, app.wall || (app.juke.solo().is_some() && app.pb.shuffle), &tip).clicked() {
         app.toggle_wall();
     }
     let rep = if app.pb.repeat == Repeat::Track { ic::REPEAT_ONCE } else { ic::REPEAT };

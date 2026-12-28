@@ -47,7 +47,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, full: Rect) {
     // Debounced search.
     let q = app.palette.query.trim().to_string();
     if q != app.palette.sent && q.chars().count() >= 2 {
-        if app.palette.changed.is_some_and(|c| c.elapsed() > Duration::from_millis(300)) {
+        if app.palette.changed.is_some_and(|c| c.elapsed() > Duration::from_millis(600)) {
             app.palette.sent = q.clone();
             app.send(Cmd::Search(q.clone()));
         } else {

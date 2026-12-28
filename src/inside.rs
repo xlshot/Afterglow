@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const FLAG: &str = "--player";
@@ -23,7 +23,7 @@ pub enum Status {
 
 /// What the player wants from the rest of the app.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Ask { Token, Ready(String), Changed, Trouble(String) }
+pub enum Ask { Token, Ready(String), Changed, State(Value), Trouble(String) }
 
 #[derive(Default)]
 struct Running { child: Option<Child>, line: Option<ChildStdin> }
@@ -35,6 +35,11 @@ pub struct Inside {
     pid: AtomicU32,
     /// How loud the player is, in percent.
     volume: AtomicU32,
+    /// Music is loaded in this player, so it knows better than Spotify's servers what is going on.
+    here: AtomicBool,
+    /// It is paused here, and since then the music went on somewhere else.
+    paused: AtomicBool,
+    away: AtomicBool,
     /// Counts starts, so that a player that has been replaced is no longer listened to.
     turn: AtomicU64,
 }
@@ -78,6 +83,8 @@ impl Inside {
     }
     /// Close the second copy, leaving the last word on how it went.
     fn end(&self) {
+        self.here.store(false, SeqCst);
+        self.away.store(false, SeqCst);
         self.pid.store(0, SeqCst);
         let Running { child, line } = std::mem::take(&mut *lock(&self.running));
         drop(line);
@@ -94,6 +101,19 @@ impl Inside {
     pub fn set_volume(&self, percent: u8) {
         self.volume.store(percent.min(100) as u32, SeqCst);
         self.tell(json!({ "volume": level(percent) }));
+    }
+    pub fn paused(&self) -> bool { self.paused.load(SeqCst) }
+    /// Spotify says another device has the music.
+    pub fn left(&self) { self.away.store(true, SeqCst); self.here.store(false, SeqCst); }
+    pub fn here(&self) -> bool { self.here.load(SeqCst) }
+    /// Pause, resume, next or prev; false if the music isn't here.
+    pub fn act(&self, what: &str) -> bool {
+        if self.here() { self.tell(json!({ "do": what })); }
+        self.here()
+    }
+    pub fn seek(&self, ms: u32) -> bool {
+        if self.here() { self.tell(json!({ "do": "seek", "ms": ms })); }
+        self.here()
     }
     pub fn give_token(&self, token: &str) { self.tell(json!({ "token": token })); }
 
@@ -133,8 +153,15 @@ impl Inside {
                         ask(Ask::Ready(id));
                     }
                     // Lost the connection; it comes back as ready by itself.
-                    "gone" => me.set(Status::Starting),
-                    "changed" => ask(Ask::Changed),
+                    "gone" => { me.here.store(false, SeqCst); me.set(Status::Starting); }
+                    "state" => {
+                        let playing = m["v"]["is_playing"].as_bool() == Some(true);
+                        me.paused.store(!playing, SeqCst);
+                        if playing { me.away.store(false, SeqCst); }
+                        let here = !m["v"].is_null() && !me.away.load(SeqCst);
+                        let was = me.here.swap(here, SeqCst);
+                        if here { ask(Ask::State(m["v"].clone())); } else if was { ask(Ask::Changed); }
+                    }
                     "error" => {
                         let kind = m["kind"].as_str().unwrap_or("");
                         let words = explain(kind, m["message"].as_str().unwrap_or(""));
@@ -251,7 +278,7 @@ mod tests {
     #[test]
     fn the_player_gets_its_token_and_becomes_a_device() {
         let (inside, (tx, rx)) = (Arc::new(Inside::default()), mpsc::channel());
-        let script = r#"echo '{"t":"browser","pid":7}'; echo '{"t":"loaded"}'; read v; echo '{"t":"token"}'; read l; case "$l" in *secret*) echo '{"t":"ready","id":"dev1"}';; esac; echo '{"t":"error","kind":"playback","message":"x"}'; echo '{"t":"volume","level":0.1}'; echo '{"t":"changed"}'; read x"#;
+        let script = r#"echo '{"t":"browser","pid":7}'; echo '{"t":"loaded"}'; read v; echo '{"t":"token"}'; read l; case "$l" in *secret*) echo '{"t":"ready","id":"dev1"}';; esac; echo '{"t":"error","kind":"playback","message":"x"}'; echo '{"t":"volume","level":0.1}'; echo '{"t":"state","v":null}'; echo '{"t":"state","v":{"is_playing":true}}'; read x; case "$x" in *next*) echo '{"t":"state","v":null}';; esac; read x"#;
         inside.launch(stand_in(script), 50, move |a| { let _ = tx.send(a); });
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(), Ask::Token);
@@ -259,7 +286,11 @@ mod tests {
         inside.give_token("secret");
         assert_eq!(next(), Ask::Ready("dev1".into()));
         assert!(matches!(next(), Ask::Trouble(_)));
+        assert_eq!(next(), Ask::State(json!({ "is_playing": true })));
+        // Skipping goes to the player; once the music has moved elsewhere it doesn't.
+        assert!(inside.act("next"));
         assert_eq!(next(), Ask::Changed);
+        assert!(!inside.act("next"));
         // One song that won't play doesn't put an end to it.
         assert_eq!(inside.device().as_deref(), Some("dev1"));
         assert_eq!(inside.pid(), 7);

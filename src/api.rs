@@ -99,6 +99,26 @@ fn spotify_running() -> bool {
 #[cfg(not(windows))]
 fn spotify_running() -> bool { false }
 
+const LIMIT: &str = "Spotify wants fewer requests.";
+
+/// Requests that (as far as anyone outside Spotify can tell) share an allowance.
+fn bucket(path: &str) -> String { path.split('/').take(if path.starts_with("/me/") { 3 } else { 2 }).collect::<Vec<_>>().join("/") }
+fn blocks_path() -> Option<PathBuf> { if cfg!(test) { None } else { session_path().map(|p| p.with_file_name("limits.json")) } }
+fn load_blocks() -> HashMap<String, i64> { blocks_path().and_then(|p| serde_json::from_slice(&std::fs::read(p).ok()?).ok()).unwrap_or_default() }
+fn now_secs() -> i64 { chrono::Utc::now().timestamp() }
+
+/// Id, name and Client ID of whoever was signed in last.
+fn me_path() -> Option<PathBuf> { if cfg!(test) { None } else { session_path().map(|p| p.with_file_name("me.json")) } }
+fn recall_me() -> Option<(String, String, String)> { serde_json::from_slice(&std::fs::read(me_path()?).ok()?).ok() }
+fn keep_me(me: &(String, String, String)) { if let (Some(p), Ok(j)) = (me_path(), serde_json::to_vec(me)) { let _ = std::fs::write(p, j); } }
+
+/// What to say while waiting `secs` for Spotify to answer again.
+fn limit_words(secs: i64, quota: bool) -> String {
+    let at = chrono::Local::now() + chrono::Duration::seconds(secs);
+    let when = if secs < 90 { format!("in {} seconds", secs.max(1)) } else if secs > 20 * 3600 { at.format("%A at %-I:%M %p").to_string() } else { at.format("at %-I:%M %p").to_string() };
+    if quota { format!("Your developer account's allowance is used up for this. It works again {when}.") } else { format!("It works again {when}.") }
+}
+
 struct Ctx {
     host: Host,
     /// Pause between looks for a player that is starting up.
@@ -112,7 +132,12 @@ struct Ctx {
     /// Bumped on logout / new login so stale tasks stop publishing.
     epoch: AtomicU64,
     poll_now: Notify,
-    blocked_until: StdMutex<Option<Instant>>,
+    /// Which requests Spotify has turned away, until when (seconds since 1970). `""` is all of them.
+    blocks: StdMutex<HashMap<String, i64>>,
+    told_limit: StdMutex<Option<Instant>>,
+    /// Counts searches and commands, so that follow-ups only happen for the latest.
+    search_seq: AtomicU64,
+    control_seq: AtomicU64,
     preferred: StdMutex<Option<String>>,
     /// The player inside this app, if it is in use.
     inside: Arc<Inside>,
@@ -130,7 +155,29 @@ impl Ctx {
         let _ = self.events.send(e);
         (self.wake)();
     }
-    fn toast(&self, s: impl Into<String>) { self.emit(Event::Toast(s.into())) }
+    fn toast(&self, s: impl Into<String>) {
+        let s = s.into();
+        if s.contains(LIMIT) {
+            // Once is enough; everything that is asked for meanwhile meets the same wall.
+            let mut told = self.told_limit.lock().unwrap();
+            if told.is_some_and(|t| t.elapsed().as_secs() < 120) { return; }
+            *told = Some(Instant::now());
+        }
+        self.emit(Event::Toast(s))
+    }
+    /// Seconds until Spotify takes requests like this again; 0 if it does now.
+    fn blocked(&self, path: &str) -> i64 {
+        let b = self.blocks.lock().unwrap();
+        ["", bucket(path).as_str()].iter().filter_map(|k| b.get(*k)).max().map_or(0, |t| (t - now_secs()).max(0))
+    }
+    /// Remembered on disk, so that starting again doesn't mean asking again too soon.
+    fn block(&self, path: &str, secs: i64, quota: bool) {
+        let mut b = self.blocks.lock().unwrap();
+        let now = now_secs();
+        b.retain(|_, t| *t > now);
+        b.insert(if quota { bucket(path) } else { String::new() }, now + secs);
+        if let (Some(p), Ok(j)) = (blocks_path(), serde_json::to_vec(&*b)) { let _ = std::fs::write(p, j); }
+    }
     fn epoch(&self) -> u64 { self.epoch.load(Ordering::SeqCst) }
 }
 
@@ -143,7 +190,7 @@ impl std::fmt::Display for ApiError {
             _ if self.reason == "NO_ACTIVE_DEVICE" => write!(f, "No active Spotify device"),
             401 => write!(f, "Spotify session expired, please sign in again"),
             403 => write!(f, "Spotify refused: {}", self.message),
-            429 => write!(f, "Spotify is rate limiting, try again {}", self.message),
+            429 => write!(f, "{LIMIT} {}", self.message),
             s => write!(f, "Spotify error {s}: {}", self.message),
         }
     }
@@ -176,7 +223,7 @@ fn save_session(client_id: &str, refresh: &str, scope: &str) -> Result<()> {
 }
 
 fn delete_session() {
-    if let Some(p) = session_path() { let _ = std::fs::remove_file(p); }
+    for p in [session_path(), me_path()].into_iter().flatten() { let _ = std::fs::remove_file(p); }
 }
 
 fn load_session() -> Option<Saved> {
@@ -200,7 +247,7 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
         session: Mutex::new(session),
         epoch: AtomicU64::new(0),
         poll_now: Notify::new(),
-        blocked_until: StdMutex::new(None),
+        blocks: StdMutex::new(load_blocks()), told_limit: Default::default(), search_seq: Default::default(), control_seq: Default::default(),
         preferred: StdMutex::new(None),
         inside,
         me: Default::default(),
@@ -305,6 +352,11 @@ fn start_inside(ctx: &Arc<Ctx>, volume: u8) {
                     Err(e) => c.toast(e.to_string()),
                 },
                 Ask::Changed => c.poll_now.notify_one(),
+                Ask::State(mut v) => {
+                    let Some(id) = c.inside.device() else { return };
+                    v["device"] = json!({ "id": id, "name": inside::NAME, "type": "Computer", "is_active": true, "volume_percent": c.inside.volume() });
+                    c.emit(Event::Playback(parse_playback(&v)));
+                }
                 Ask::Trouble(t) => c.toast(t),
                 Ask::Ready(id) => settle_inside(&c, &id).await,
             }
@@ -485,14 +537,9 @@ async fn api(ctx: &Ctx, method: Method, path: &str, query: &[(&str, String)], bo
     let mut stale: Option<String> = None;
     let mut waited = 0;
     loop {
-        let blocked = *ctx.blocked_until.lock().unwrap();
-        if let Some(until) = blocked {
-            let left = until.saturating_duration_since(Instant::now());
-            if left > Duration::from_secs(10) {
-                return Err(ApiError { status: 429, reason: String::new(), message: format!("in {}s", left.as_secs()) }.into());
-            }
-            if !left.is_zero() { tokio::time::sleep(left).await; }
-        }
+        let left = ctx.blocked(path);
+        if left > 10 { return Err(ApiError { status: 429, reason: String::new(), message: limit_words(left, false) }.into()); }
+        if left > 0 { tokio::time::sleep(Duration::from_secs(left as u64)).await; }
         let token = access_token(ctx, stale.as_deref()).await?;
         let mut req = ctx.http.request(method.clone(), format!("{}{path}", ctx.base)).bearer_auth(&token).query(query);
         match body {
@@ -507,12 +554,15 @@ async fn api(ctx: &Ctx, method: Method, path: &str, query: &[(&str, String)], bo
             continue;
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let secs: u64 = res.headers().get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(3);
-            *ctx.blocked_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+            let secs: i64 = res.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+            let body = res.text().await.unwrap_or_default();
+            // The allowance of the developer account, as opposed to too many at once.
+            let quota = body.contains("QUOTA_EXCEEDED");
+            log::warn!("limited: {path} for {secs}s, quota: {quota}");
+            ctx.block(path, secs, quota);
             waited += 1;
-            if secs <= 10 && waited <= 2 { continue; }
-            return Err(ApiError { status: 429, reason: String::new(), message: format!("in {secs}s") }.into());
+            if !quota && secs <= 10 && waited <= 3 { continue; }
+            return Err(ApiError { status: 429, reason: String::new(), message: limit_words(secs, quota) }.into());
         }
         let text = res.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -671,6 +721,13 @@ fn parse_playback(v: &Value) -> Playback {
 
 // ---------------------------------------------------------------- polling
 
+/// When to look again: around the end of the song, and now and then for changes made elsewhere.
+fn pace(p: &Playback) -> Duration {
+    if !p.playing { return Duration::from_secs(if p.device.is_some() { 12 } else { 20 }); }
+    let left = p.track.as_ref().map_or(5000, |t| t.duration_ms.saturating_sub(p.progress_ms) as u64);
+    Duration::from_millis((left + 400).clamp(1000, 5000))
+}
+
 async fn poll_loop(ctx: Arc<Ctx>) {
     let mut had_error = false;
     loop {
@@ -686,9 +743,20 @@ async fn poll_loop(ctx: Arc<Ctx>) {
                             sess.announced = true;
                             *ctx.me.lock().unwrap() = s(&me["id"]);
                             let user = me["display_name"].as_str().or(me["id"].as_str()).unwrap_or("you").to_string();
+                            keep_me(&(s(&me["id"]), user.clone(), sess.client_id.clone()));
                             ctx.emit(Event::LoggedIn { user });
                             delay = Duration::ZERO;
                         }
+                    }
+                    Err(e) if status_of(&e) == 429 && let Some(me) = recall_me() => {
+                        ctx.toast(e.to_string());
+                        let mut g = ctx.session.lock().await;
+                        if ctx.epoch() == epoch && let Some(sess) = g.as_mut().filter(|x| x.client_id == me.2) {
+                            sess.announced = true;
+                            *ctx.me.lock().unwrap() = me.0;
+                            ctx.emit(Event::LoggedIn { user: me.1 });
+                            delay = Duration::ZERO;
+                        } else { delay = Duration::from_secs(30); }
                     }
                     Err(e) => {
                         if !had_error { ctx.toast(format!("Can't reach Spotify: {e}")); }
@@ -697,24 +765,30 @@ async fn poll_loop(ctx: Arc<Ctx>) {
                     }
                 }
             } else {
-                match get(&ctx, "/me/player", &[]).await {
+                // The player in here says by itself what it is doing.
+                let here = ctx.inside.here();
+                if here && !ctx.inside.paused() { delay = Duration::from_secs(60); } else { match get(&ctx, "/me/player", &[]).await {
                     Ok(v) => {
                         had_error = false;
                         let p = if v.is_object() { parse_playback(&v) } else { Playback::default() };
-                        delay = Duration::from_secs(if p.playing { 2 } else if p.device.is_some() { 4 } else { 7 });
-                        if ctx.epoch() == epoch { ctx.emit(Event::Playback(p)); }
+                        delay = pace(&p);
+                        // Paused here: only worth a look now and then, for a phone that has taken over.
+                        if here {
+                            delay = Duration::from_secs(30);
+                            if p.playing && p.device.as_ref().map(|d| &d.id) != ctx.inside.device().as_ref() { ctx.inside.left(); delay = pace(&p); }
+                        }
+                        if ctx.epoch() == epoch && !ctx.inside.here() { ctx.emit(Event::Playback(p)); }
                     }
                     Err(e) => {
                         if !had_error && status_of(&e) != 429 && ctx.epoch() == epoch { ctx.toast(e.to_string()); }
                         had_error = true;
-                        delay = Duration::from_secs(8);
+                        delay = Duration::from_secs(15);
                     }
-                }
+                } }
             }
         }
         // Honour a long Retry-After instead of hammering.
-        let blocked = *ctx.blocked_until.lock().unwrap();
-        if let Some(until) = blocked { delay = delay.max(until.saturating_duration_since(Instant::now())); }
+        delay = delay.max(Duration::from_secs(ctx.blocked("/me/player") as u64));
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = ctx.poll_now.notified() => tokio::time::sleep(Duration::from_millis(350)).await,
@@ -745,27 +819,22 @@ async fn control_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         for cmd in coalesce(batch) {
             let toggle = matches!(cmd, Cmd::Play | Cmd::Pause);
             match control(&ctx, &cmd).await {
-                Ok(()) => {
-                    if matches!(cmd, Cmd::Queue(_) | Cmd::Shuffle(_) | Cmd::PlayUris { .. } | Cmd::PlayIn { .. } | Cmd::PlayContext(_)) {
-                        // What's next has changed; Spotify needs a moment to catch up.
-                        let ctx = ctx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(900)).await;
-                            data_cmd(ctx, Cmd::LoadQueue).await;
-                        });
-                    }
-                }
+                Ok(()) => {}
                 // Play while playing / pause while paused is not worth reporting.
                 Err(e) if toggle && status_of(&e) == 403 && e.to_string().contains("Restriction") => {}
                 Err(e) => ctx.toast(e.to_string()),
             }
         }
-        ctx.poll_now.notify_one();
-        // Spotify's state lags a command by a moment; look again.
+        if ctx.inside.here() { continue; }
+        // Spotify's state lags a command by a moment, so look twice; once for a whole burst.
         let c = ctx.clone();
+        let turn = ctx.control_seq.fetch_add(1, Ordering::SeqCst) + 1;
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            c.poll_now.notify_one();
+            for wait in [250, 1300] {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                if c.control_seq.load(Ordering::SeqCst) != turn { return; }
+                c.poll_now.notify_one();
+            }
         });
     }
 }
@@ -894,6 +963,15 @@ async fn control(ctx: &Ctx, cmd: &Cmd) -> Result<()> {
         api(ctx, Method::PUT, "/me/player", &[], Some(&json!({ "device_ids": [id], "play": play }))).await?;
         return Ok(());
     }
+    // The player in here takes these directly.
+    if match cmd {
+        Cmd::Play => ctx.inside.act("resume"),
+        Cmd::Pause => ctx.inside.act("pause"),
+        Cmd::Next => ctx.inside.act("next"),
+        Cmd::Prev => ctx.inside.act("prev"),
+        Cmd::Seek(ms) => ctx.inside.seek(*ms),
+        _ => false,
+    } { return Ok(()); }
     let Some((method, path, query, body)) = control_request(cmd) else { return Ok(()) };
     let Err(e) = api(ctx, method.clone(), path, &query, body.as_ref()).await else { return Ok(()) };
     let no_device = e.downcast_ref::<ApiError>()
@@ -1182,6 +1260,9 @@ async fn load_library(ctx: &Ctx, epoch: u64) {
         Err(e) => error = Some(e),
     }
     if ctx.epoch() != epoch { return; }
+    let limited = error.as_ref().is_some_and(|e| status_of(e) == 429);
+    if limited && let Some(old) = recall(ctx, "library").map(|k| k.items.into_iter().filter_map(|v| serde_json::from_value::<Collection>(v).ok()).collect::<Vec<_>>()).filter(|o| o.len() > lib.len()) { lib = old; }
+    if error.is_none() { keep(ctx, "library", "", &lib.iter().filter_map(|c| serde_json::to_value(c).ok()).collect::<Vec<_>>()); }
     ctx.emit(Event::Library(lib));
     if let Some(e) = error { ctx.toast(format!("Part of your library didn't load: {e}")); }
 }
@@ -1197,11 +1278,83 @@ async fn album_tracks(ctx: &Ctx, album: &Value) -> Result<Vec<Track>> {
     Ok(v.iter().filter_map(|t| parse_track(t, Some(album))).collect())
 }
 
+/// A list as it was last time, with a mark that tells whether it has changed since.
+#[derive(Serialize, Deserialize)]
+struct Kept { mark: String, items: Vec<Value> }
+fn kept_path(ctx: &Ctx, id: &str) -> Option<PathBuf> {
+    if cfg!(test) { return None; }
+    let safe = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    Some(dirs::cache_dir()?.join("afterglow").join("lists").join(format!("{}-{}.json", safe(&ctx.me.lock().unwrap()), safe(id))))
+}
+fn recall(ctx: &Ctx, id: &str) -> Option<Kept> { serde_json::from_slice(&std::fs::read(kept_path(ctx, id)?).ok()?).ok() }
+fn keep(ctx: &Ctx, id: &str, mark: &str, items: &[Value]) {
+    let Some(p) = kept_path(ctx, id) else { return };
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(j) = serde_json::to_vec(&Kept { mark: mark.into(), items: items.iter().map(slim).collect() }) { let _ = std::fs::write(p, j); }
+}
+/// Only what the app reads of a list's entry.
+fn slim(v: &Value) -> Value {
+    let t = if v["item"].is_object() { &v["item"] } else if v["track"].is_object() { &v["track"] } else { return v.clone() };
+    let al = &t["album"];
+    let artists: Vec<Value> = t["artists"].as_array().into_iter().flatten().map(|a| json!({ "id": a["id"], "name": a["name"] })).collect();
+    json!({ "is_local": v["is_local"], "item": { "type": t["type"], "is_local": t["is_local"], "id": t["id"], "uri": t["uri"], "name": t["name"], "duration_ms": t["duration_ms"], "explicit": t["explicit"],
+        "artists": artists, "album": { "id": al["id"], "name": al["name"], "images": al["images"] } } })
+}
+
+/// Liked songs: the first page and the count give away any change.
+async fn liked(ctx: &Ctx) -> Result<Vec<Value>> {
+    let first = match get(ctx, "/me/tracks", &[("limit", "50".into()), ("offset", "0".into())]).await {
+        Ok(v) => v,
+        Err(e) => return recall(ctx, "liked").filter(|_| status_of(&e) == 429).map(|k| k.items).ok_or(e),
+    };
+    let mut items = first["items"].as_array().cloned().unwrap_or_default();
+    let ids = items.iter().map(|v| s(&slim(v)["item"]["id"])).collect::<Vec<_>>().join(",");
+    let mark = format!("{} {ids}", first["total"]);
+    if let Some(k) = recall(ctx, "liked").filter(|k| k.mark == mark) { return Ok(k.items); }
+    let mut whole = true;
+    let mut more = first["next"].as_str().is_some();
+    while more && items.len() < 2000 {
+        match get(ctx, "/me/tracks", &[("limit", "50".into()), ("offset", items.len().to_string())]).await {
+            Ok(v) => {
+                let a = v["items"].as_array().cloned().unwrap_or_default();
+                more = v["next"].as_str().is_some() && !a.is_empty();
+                items.extend(a);
+            }
+            Err(e) => { ctx.toast(format!("List is incomplete: {e}")); whole = false; break; }
+        }
+    }
+    if whole { keep(ctx, "liked", &mark, &items); }
+    Ok(items)
+}
+
+/// A playlist's entries. Its snapshot changes with every edit.
+async fn playlist_items(ctx: &Ctx, id: &str) -> Result<Vec<Value>> {
+    let mark = async || get(ctx, &format!("/playlists/{id}"), &[("fields", "snapshot_id".into())]).await.map(|v| s(&v["snapshot_id"]));
+    let old = recall(ctx, id);
+    let mut now = None;
+    if let Some(k) = old {
+        match mark().await {
+            Ok(m) if m == k.mark => return Ok(k.items),
+            Ok(m) => now = Some(m),
+            // Better last time's songs than none.
+            Err(e) if status_of(&e) == 429 => return Ok(k.items),
+            Err(_) => {}
+        }
+    }
+    let v = pages(ctx, &format!("/playlists/{id}/items"), &[], 50, 40).await?;
+    // One page isn't worth keeping, and a list cut short by a limit mustn't pass for the whole.
+    if v.len() > 50 && kept_path(ctx, id).is_some() && ctx.blocked("/playlists") == 0 {
+        if now.is_none() { now = mark().await.ok(); }
+        if let Some(m) = now.filter(|m| !m.is_empty()) { keep(ctx, id, &m, &v); }
+    }
+    Ok(v)
+}
+
 async fn load_tracks(ctx: &Ctx, c: &Collection) -> Result<Vec<Track>> {
     Ok(match c.kind {
-        Kind::Liked => pages(ctx, "/me/tracks", &[], 50, 40).await?.iter().filter_map(parse_entry).collect(),
+        Kind::Liked => liked(ctx).await?.iter().filter_map(parse_entry).collect(),
         Kind::Playlist => {
-            let v = pages(ctx, &format!("/playlists/{}/items", c.id), &[], 50, 40).await?;
+            let v = playlist_items(ctx, &c.id).await?;
             ctx.entries.lock().unwrap().insert(c.id.clone(), v.iter().map(Entry::parse).collect());
             v.iter().filter_map(parse_entry).collect()
         }
@@ -1211,8 +1364,20 @@ async fn load_tracks(ctx: &Ctx, c: &Collection) -> Result<Vec<Track>> {
             unique(v["items"].as_array().into_iter().flatten().filter_map(parse_entry))
         }
         Kind::Album => {
-            let album = get(ctx, &format!("/albums/{}", c.id), &[]).await?;
-            album_tracks(ctx, &album).await?
+            // Albums don't change.
+            let album = match recall(ctx, &c.id).and_then(|k| k.items.into_iter().next()) {
+                Some(a) => a,
+                None => {
+                    let a = get(ctx, &format!("/albums/{}", c.id), &[]).await?;
+                    keep(ctx, &c.id, "", std::slice::from_ref(&a));
+                    a
+                }
+            };
+            // Its first fifty songs come with it.
+            match album["tracks"]["items"].as_array().filter(|_| album["tracks"]["next"].is_null()) {
+                Some(a) if !a.is_empty() => a.iter().filter_map(|t| parse_track(t, Some(&album))).collect(),
+                _ => album_tracks(ctx, &album).await?,
+            }
         }
         Kind::Artist => {
             let albums = pages(ctx, &format!("/artists/{}/albums", c.id), &[("include_groups", "album,single".into())], 10, 3).await?;
@@ -1243,6 +1408,7 @@ async fn search(ctx: &Ctx, query: String) -> Result<()> {
         ctx.emit(Event::SearchResults { query, tracks: vec![], collections: vec![] });
         return Ok(());
     }
+    let turn = ctx.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let q = [("q", query.clone()), ("type", "track,artist,album,playlist".into()), ("limit", "10".into())];
     let first = get(ctx, "/search", &q).await?;
     let list = |v: &Value, k: &str| v[k]["items"].as_array().cloned().unwrap_or_default();
@@ -1253,7 +1419,10 @@ async fn search(ctx: &Ctx, query: String) -> Result<()> {
     collections.extend(list(&first, "playlists").iter().filter_map(|p| parse_playlist(p, &me)));
     ctx.emit(Event::SearchResults { query: query.clone(), tracks: tracks.clone(), collections: collections.clone() });
     if first["tracks"]["next"].as_str().is_none() { return Ok(()); }
+    // More songs only if this is what they were typing toward.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     for offset in [10, 20] {
+        if ctx.search_seq.load(Ordering::SeqCst) != turn { return Ok(()); }
         let q = [("q", query.clone()), ("type", "track".into()), ("limit", "10".into()), ("offset", offset.to_string())];
         let Ok(v) = get(ctx, "/search", &q).await else { break };
         tracks.extend(list(&v, "tracks").iter().filter_map(|t| parse_track(t, None)));
@@ -1393,6 +1562,35 @@ async fn load_art(ctx: Arc<Ctx>, url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_are_kept_apart_and_said_plainly() {
+        let c = ctx_for(String::new(), host(|| false));
+        assert_eq!(c.blocked("/me/player/next"), 0);
+        // The allowance for one kind of request leaves the others alone.
+        c.block("/playlists/abc/items", 4000, true);
+        assert!(c.blocked("/playlists/xyz") > 3900 && c.blocked("/me/player") == 0);
+        // Too many at once goes for everything.
+        c.block("/me/player/queue", 30, false);
+        assert!((25..=30).contains(&c.blocked("/search")));
+        assert!(limit_words(5, false).contains("5 seconds") && limit_words(4000, true).contains("allowance") && limit_words(4000, true).contains('M'));
+        assert_eq!((bucket("/me/player/queue"), bucket("/albums/1/tracks")), ("/me/player".into(), "/albums".into()));
+    }
+
+    #[test]
+    fn spotify_is_asked_seldom() {
+        let t = |ms| Some(Track { duration_ms: ms, ..Default::default() });
+        let p = |playing, at| pace(&Playback { playing, progress_ms: at, track: t(200_000), device: Some(Device { id: "d".into(), name: "d".into(), kind: "Computer".into(), active: true, volume: 1 }), ..Default::default() }).as_millis();
+        assert_eq!((p(true, 0), p(true, 198_000), p(true, 200_000), p(false, 0)), (5000, 2400, 1000, 12_000));
+    }
+
+    #[test]
+    fn a_kept_entry_reads_like_the_one_from_spotify() {
+        let v = json!({ "added_at": "x", "item": { "type": "track", "id": "1", "uri": "spotify:track:1", "name": "N", "duration_ms": 5, "explicit": true, "popularity": 3,
+            "artists": [{ "id": "a", "name": "A", "href": "h" }], "album": { "id": "b", "name": "B", "images": [{ "url": "u", "width": 640 }], "x": 1 } } });
+        assert_eq!(format!("{:?}", parse_entry(&slim(&v))), format!("{:?}", parse_entry(&v)));
+        assert!(parse_entry(&v).is_some() && slim(&v)["item"]["popularity"].is_null());
+    }
 
     #[test]
     fn lrc() {
@@ -1569,7 +1767,7 @@ mod tests {
         let ctx = Ctx {
             host: host(|| false), device_wait: Duration::ZERO, base: fake_spotify(there.clone()).await, http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
             session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
+            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocks: Default::default(), told_limit: Default::default(), search_seq: Default::default(), control_seq: Default::default(), preferred: StdMutex::new(None), inside: Default::default(),
             me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
         };
         let list = Collection { access: Access::Full, ..pseudo(Kind::Playlist, "p", "P", "") };
@@ -1684,7 +1882,7 @@ mod tests {
             host, device_wait: Duration::from_millis(2), base,
             http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
             session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
+            epoch: AtomicU64::new(0), poll_now: Notify::new(), blocks: Default::default(), told_limit: Default::default(), search_seq: Default::default(), control_seq: Default::default(), preferred: StdMutex::new(None), inside: Default::default(),
             me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
         }
     }
@@ -1751,7 +1949,7 @@ mod tests {
                 host: host(opens), device_wait: Duration::from_millis(5), base: base.clone(),
                 http: reqwest::Client::builder().no_proxy().build().unwrap(), events: tx, wake: Arc::new(|| {}),
                 session: Mutex::new(Some(Session { client_id: String::new(), refresh: String::new(), scope: String::new(), access: "t".into(), expires: Instant::now() + Duration::from_secs(3600), announced: true })),
-                epoch: AtomicU64::new(0), poll_now: Notify::new(), blocked_until: StdMutex::new(None), preferred: StdMutex::new(None), inside: Default::default(),
+                epoch: AtomicU64::new(0), poll_now: Notify::new(), blocks: Default::default(), told_limit: Default::default(), search_seq: Default::default(), control_seq: Default::default(), preferred: StdMutex::new(None), inside: Default::default(),
                 me: Default::default(), entries: Default::default(), art_busy: Default::default(), art_slots: Semaphore::new(1),
             }, rx)
         };

@@ -45,7 +45,7 @@ fn field(app: &mut App, ui: &mut Ui, s: &mut State, entering: bool, at: Pos2, wi
     }
     if s.text.trim() == app.search_query {
         s.changed = None;
-    } else if s.text.trim().is_empty() || enter || s.changed.is_none_or(|t| now - t >= 0.35) {
+    } else if s.text.trim().is_empty() || enter || s.changed.is_none_or(|t| now - t >= 0.6) {
         s.changed = None;
         s.got = false;
         app.search(&s.text);

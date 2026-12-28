@@ -43,8 +43,18 @@ fn sift(all: &[Track], filter: &Filter, plays: &[Play], now: i64) -> Vec<Track> 
     out
 }
 
+/// An album that has the jukebox to itself, and the row it stands in for.
+struct Solo {
+    album: Collection,
+    since: Instant,
+    /// One of its songs has been heard.
+    begun: bool,
+    row: (Vec<Track>, usize),
+}
+
 #[derive(Default)]
 pub struct State {
+    solo: Option<Solo>,
     /// Id of the collection whose songs are in the machine.
     pub source: String,
     /// Every song of it, and the ones in the row.
@@ -83,6 +93,37 @@ pub struct State {
 }
 
 impl State {
+    /// The album standing here on its own, if one is.
+    pub fn solo(&self) -> Option<&Collection> { self.solo.as_ref().map(|s| &s.album) }
+    /// Put one album in place of the row, turned to its track list.
+    pub fn put_on(&mut self, album: &Collection) {
+        let row = self.solo.take().map(|s| s.row).unwrap_or_else(|| (std::mem::take(&mut self.songs), self.front));
+        let face = Track { name: album.name.clone(), album: album.name.clone(), album_id: album.id.clone(), artists: vec![album.subtitle.clone()], art_url: album.art_url.clone(), ..Default::default() };
+        self.solo = Some(Solo { album: album.clone(), since: Instant::now(), begun: false, row });
+        self.songs = vec![face];
+        (self.pos, self.front, self.album_at, self.guest, self.turned, self.touched) = (0.0, 0, Some(0), None, Some(0), None);
+    }
+    /// Bring the row back.
+    fn take_off(&mut self) {
+        let Some(s) = self.solo.take() else { return };
+        (self.songs, self.front) = s.row;
+        self.pos = self.front as f32;
+        (self.album_at, self.guest) = (None, None);
+        self.find_playing();
+    }
+    /// Keep the album up while it plays, songs added in between included. True once it is over.
+    fn attend(&mut self, playing: Option<&Track>, context: Option<&str>, next: Option<&Track>) -> bool {
+        let (Some(s), Some(p)) = (&mut self.solo, playing) else { return false };
+        let from = |t: &Track| t.album_id == s.album.id;
+        if from(p) || context == Some(s.album.uri.as_str()) || (s.begun && next.is_some_and(from)) {
+            s.begun = true;
+            // Some songs carry another edition's album; the case shown is always the playing one's.
+            if self.songs.first().is_none_or(|f| f.id.is_empty() || f.album_id != p.album_id) { self.songs = vec![p.clone()]; }
+            return false;
+        }
+        // Spotify takes a moment to start.
+        s.begun || s.since.elapsed().as_secs() > 15
+    }
     pub fn fill(&mut self, songs: Vec<Track>) {
         self.songs = songs.iter().take(CAPACITY).cloned().collect();
         self.all = songs;
@@ -114,6 +155,14 @@ impl State {
         self.wanted = None;
         if songs.is_empty() && !self.songs.is_empty() { return; }
         self.source = id.into();
+        // An album that is on stays on; this goes behind it.
+        if let Some(mut s) = self.solo.take() {
+            let (up, turned) = (std::mem::take(&mut self.songs), self.turned);
+            self.fill(songs);
+            s.row = (std::mem::replace(&mut self.songs, up), 0);
+            (self.solo, self.album_at, self.turned) = (Some(s), Some(0), turned);
+            return;
+        }
         self.fill(songs);
     }
     /// Flip the row by some number of records.
@@ -159,9 +208,11 @@ impl State {
 }
 
 /// Put a playlist in the machine. What's in it now stays until the new records arrive.
-/// Albums aren't loaded: one that plays gets a record of its own, with its songs on the back.
+/// An album stands there alone instead, turned to its track list, until it has played.
 pub fn load(app: &mut App, c: &Collection) {
-    if matches!(c.kind, Kind::Artist | Kind::Album) { return; }
+    if c.kind == Kind::Album { return put_on(app, c); }
+    if c.kind == Kind::Artist { return; }
+    app.juke.take_off();
     app.juke.touched = None;
     if app.juke.source == c.id && !app.juke.songs.is_empty() { app.juke.wanted = None; return; }
     app.juke.wanted = Some(c.id.clone());
@@ -169,11 +220,29 @@ pub fn load(app: &mut App, c: &Collection) {
     if !tracks.is_empty() || app.is_demo() || app.cache.contains_key(&c.id) { app.juke.receive(&c.id, tracks); }
 }
 
+/// Give the jukebox over to an album. It plays in order, so the shuffle wall goes.
+pub fn put_on(app: &mut App, album: &Collection) {
+    if app.wall || app.pb.shuffle {
+        (app.wall, app.wall_set, app.peek, app.pb.shuffle) = (false, Instant::now(), false, false);
+        app.send(Cmd::Shuffle(false));
+    }
+    app.juke.put_on(album);
+}
+/// Back to the row, or to the wall if shuffle was turned on meanwhile.
+pub fn take_off(app: &mut App) {
+    app.juke.take_off();
+    if app.pb.shuffle { (app.wall, app.wall_set) = (true, Instant::now()); }
+}
+/// Called all the time: an album that has played leaves by itself.
+pub fn attend(app: &mut App) {
+    if app.juke.attend(app.pb.track.as_ref(), app.pb.context.as_deref(), app.queue.first()) { take_off(app); }
+}
+
 pub use super::wall::song_changed;
 
 /// Punch in a song: it joins the queue, or starts right away if the machine is idle.
 pub fn select(app: &mut App, slot: usize) {
-    let Some(t) = app.juke.songs.get(slot).cloned() else { return };
+    let Some(t) = app.juke.songs.get(slot).filter(|_| app.juke.solo.is_none()).cloned() else { return };
     app.queue_track(&t);
 }
 
@@ -225,7 +294,7 @@ fn row(app: &mut App, ui: &mut Ui, m: Map) {
     // A new song brings its cover to the front, unless someone is busy flipping.
     let current = app.pb.track.clone();
     let playing = current.as_ref().map(|t| t.id.clone()).unwrap_or_default();
-    if let Some(t) = &current && app.juke.seen_track != t.id && app.juke.touched.is_none_or(|t| t.elapsed().as_secs_f32() > 8.0) {
+    if app.juke.solo.is_none() && let Some(t) = &current && app.juke.seen_track != t.id && app.juke.touched.is_none_or(|t| t.elapsed().as_secs_f32() > 8.0) {
         app.juke.follow(t);
     }
     let last = app.juke.songs.len() - 1;
@@ -347,7 +416,12 @@ fn now(app: &mut App, ui: &mut Ui, m: Map) {
     }
     pill(app, ui, m.t(24.0), m.u, if up { "Now Playing" } else { "In the jukebox" }, up);
     if front.is_none() { return; }
-    if !up {
+    if !up && let Some(album) = app.juke.solo().cloned() {
+        let r = Rect::from_center_size(m.t(143.0), vec2(120.0, (30.0 * m.u).clamp(24.0, 34.0)));
+        if app.juke.solo.as_ref().is_some_and(|s| s.since.elapsed().as_secs() < 6) {
+            theme::shadow_text(ui, m.t(140.0), Align2::CENTER_CENTER, "Starting…", f((13.0 * m.u).max(10.5)), Color32::from_white_alpha(215), wide);
+        } else if kit::button(ui, "solo-play", r, "Play", true).clicked() { app.play_collection(&album); }
+    } else if !up {
         // Not playing yet: start it, or line it up.
         let h = (30.0 * m.u).clamp(24.0, 34.0);
         let w = h * 3.5;
@@ -370,6 +444,15 @@ fn back_to_wall(app: &mut App, ui: &mut Ui, body: Rect) {
     let label = format!("{}  Back to the wall", ic::ARROW_LEFT);
     let w = ui.painter().layout_no_wrap(label.clone(), f(13.0), TEXT).size().x + 26.0;
     if kit::chip(ui, "to-wall", pos2(body.center().x - w / 2.0, body.min.y + 10.0), &label, false).clicked() { app.peek = false; }
+}
+
+/// While an album has the jukebox to itself, this leads back to the playlist.
+fn back_to_row(app: &mut App, ui: &mut Ui, body: Rect) {
+    let name = app.library.iter().find(|c| c.id == app.juke.source).map_or("the jukebox".to_string(), |c| c.name.clone());
+    let short: String = if name.chars().count() > 28 { name.chars().take(27).chain(['…']).collect() } else { name };
+    let label = format!("{}  Back to {short}", ic::ARROW_LEFT);
+    let w = ui.painter().layout_no_wrap(label.clone(), f(13.0), TEXT).size().x + 26.0;
+    if kit::chip(ui, "to-row", pos2(body.center().x - w / 2.0, body.min.y + 10.0), &label, false).on_hover_text("The album keeps playing").clicked() { take_off(app); }
 }
 
 /// Which songs of the playlist to put in the row.
@@ -442,7 +525,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, body: Rect, audio: &Analysis) {
         row(app, ui, m);
     }
     now(app, ui, m);
-    if app.wall { back_to_wall(app, ui, body); } else { filters(app, ui, body); }
+    if app.wall { back_to_wall(app, ui, body); } else if app.juke.solo.is_some() { back_to_row(app, ui, body); } else { filters(app, ui, body); }
 }
 
 #[cfg(test)]
@@ -473,6 +556,35 @@ mod tests {
         assert_eq!(s.songs[s.front].id, "a3");
         // The visitor has gone home.
         assert_eq!(s.songs.len(), 3);
+    }
+
+    #[test]
+    fn an_album_has_the_jukebox_to_itself_until_it_is_over() {
+        let t = |id: &str, album: &str| Track { id: id.into(), album_id: album.into(), ..Default::default() };
+        let c = |id: &str| Collection { kind: Kind::Album, id: id.into(), uri: format!("u:{id}"), name: id.into(), subtitle: String::new(), art_url: None, access: Access::View };
+        let mut s = State::default();
+        s.fill(vec![t("p1", "x"), t("p2", "y"), t("p3", "z")]);
+        s.follow(&t("p2", "y"));
+        s.put_on(&c("a"));
+        assert_eq!((s.songs.len(), s.turned), (1, Some(0)));
+        // The old song is still on until Spotify gets to it.
+        assert!(!s.attend(Some(&t("p2", "y")), None, None) && !s.up(Some(&t("p2", "y"))));
+        for id in ["a1", "a2"] { assert!(!s.attend(Some(&t(id, "a")), None, None) && s.up(Some(&t(id, "a")))); }
+        // A song from the queue in between shows its own case, then the album is back.
+        assert!(!s.attend(Some(&t("q", "other")), None, Some(&t("a3", "a"))) && s.up(Some(&t("q", "other"))));
+        assert!(!s.attend(Some(&t("a3", "a")), None, None) && s.up(Some(&t("a3", "a"))));
+        // A playlist arriving late goes behind it.
+        s.wanted = Some("late".into());
+        s.receive("late", vec![t("l1", "l"), t("l2", "m")]);
+        assert_eq!((s.songs.len(), s.turned), (1, Some(0)));
+        // Another album takes its place without losing the row.
+        s.put_on(&c("b"));
+        assert!(!s.attend(Some(&t("a3", "a")), None, None));
+        assert!(!s.attend(Some(&t("b1", "elsewhere")), Some("u:b"), None) && s.up(Some(&t("b1", "elsewhere"))));
+        assert!(s.attend(Some(&t("l2", "m")), None, None));
+        s.take_off();
+        s.follow(&t("l2", "m"));
+        assert_eq!((s.songs.len(), s.front, s.turned), (2, 1, None));
     }
 
     #[test]

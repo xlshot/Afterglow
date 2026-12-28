@@ -344,7 +344,7 @@ fn play_from(app: &mut App, t: &Track) {
     let uris = order.iter().map(|t| t.uri.clone()).collect();
     app.juke.asked = Some((t.id.clone(), Instant::now()));
     // The order is already shuffled; Spotify mustn't shuffle it again.
-    app.send(Cmd::Shuffle(false));
+    if app.pb.shuffle { app.send(Cmd::Shuffle(false)); }
     app.juke.off_course(false);
     app.juke.course = order.iter().map(|t| t.id.clone()).collect();
     app.set_lineup(order);

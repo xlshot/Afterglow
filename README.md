@@ -57,6 +57,9 @@ open the devices panel and look under **Visuals listen to**.
   sleep timer with fade
 
 ## Limits set by Spotify
+Spotify counts requests per developer account, for everyone who uses its Client ID together. If you run into its limits, let each
+person make their own Client ID.
+
 New developer apps (since Feb 2026) get no recommendations, audio analysis or artist top tracks,
 only show the songs of playlists you own or collaborate on, and allow at most 5 users.
 

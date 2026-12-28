@@ -65,6 +65,9 @@ pub struct App {
     pub sleep_at: Option<Instant>,
     sleep_volume: Option<u8>,
     volume_set: Option<Instant>,
+    /// When to ask for the queue, and whether a song is liked; put off while things keep changing.
+    queue_due: Option<Instant>,
+    liked_due: Option<(Instant, String)>,
     /// The song at whose end the wall last chose the next one.
     wall_took: String,
     /// The part of a percent that a slow drag or scroll hasn't added up to yet.
@@ -100,7 +103,7 @@ pub struct App {
     update_checked: Option<Instant>,
     /// Shuffle's wall is up in place of the jukebox, and when it was last switched by hand.
     pub wall: bool,
-    wall_set: Instant,
+    pub wall_set: Instant,
     /// One album opened from the wall stands in front of it.
     pub peek: bool,
     /// When the song last changed.
@@ -171,7 +174,7 @@ impl App {
             art_requested: HashSet::new(),
             colors: [Color32::from_rgb(150, 90, 255), Color32::from_rgb(255, 70, 160), Color32::from_rgb(40, 210, 255)],
             scene: Scene::Home, drawer: None, palette: Palette::default(), filter: String::new(), toasts: Vec::new(), notices: Vec::new(), unread: false, autoplayed: String::new(),
-            mini: false, sleep_at: None, sleep_volume: None, volume_set: None, wall_took: String::new(), volume_rest: 0.0, ab: (None, None),
+            mini: false, sleep_at: None, sleep_volume: None, volume_set: None, queue_due: None, liked_due: None, wall_took: String::new(), volume_rest: 0.0, ab: (None, None),
             listened_ms: 0.0, skip_guard: Instant::now(), energy_time: 0.0, shot_pending: 0, shot: Default::default(),
             juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, card_slide: [0.0; 2], side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
             demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, here: None, last_save: Instant::now(),
@@ -231,7 +234,11 @@ impl App {
         // On the wall, skipping goes from card to card.
         if matches!(cmd, Cmd::Next) && views::wall::next(self) { return; }
         let demo_cmd = self.is_demo() && !matches!(cmd, Cmd::Login { .. } | Cmd::Logout | Cmd::LoadArt(_));
-        if !demo_cmd { let _ = self.api.tx.send(cmd); return; }
+        if !demo_cmd {
+            if matches!(cmd, Cmd::Queue(_) | Cmd::Shuffle(_) | Cmd::PlayUris { .. } | Cmd::PlayIn { .. } | Cmd::PlayContext(_)) { self.queue_due = Some(Instant::now() + Duration::from_millis(1500)); }
+            let _ = self.api.tx.send(cmd);
+            return;
+        }
         let now = self.progress();
         match cmd {
             Cmd::Play | Cmd::Pause => {
@@ -313,8 +320,10 @@ impl App {
                 self.lyrics = None;
                 self.send(Cmd::LoadLyrics(t.clone()));
                 if !self.is_demo() {
-                    self.send(Cmd::CheckLiked(t.uri.clone()));
-                    self.send(Cmd::LoadQueue);
+                    // Only once a song stays on, and only if it isn't known already.
+                    let known = self.liked.contains_key(&t.uri) || self.cache.get("liked").is_some_and(|l| l.iter().any(|x| x.id == t.id));
+                    if known { self.liked.entry(t.uri.clone()).or_insert(true); }
+                    self.liked_due = (!known).then(|| (Instant::now() + Duration::from_millis(1500), t.uri.clone()));
                 }
                 if let Some(&(intro, _)) = self.store.trims.get(&t.id) {
                     if pb.progress_ms < intro { pb.progress_ms = intro; self.send(Cmd::Seek(intro)); }
@@ -323,7 +332,13 @@ impl App {
         }
         // Shuffle turned on in Spotify brings the wall up. Off doesn't take it down: Spotify also
         // reports that when a card is played, since the shuffled order comes from here.
-        if pb.shuffle && !self.pb.shuffle && self.wall_set.elapsed() > Duration::from_secs(6) { self.wall = true; }
+        if pb.shuffle && !self.pb.shuffle && self.juke.solo().is_none() && self.wall_set.elapsed() > Duration::from_secs(6) { self.wall = true; }
+        // An album started from the phone, or still on from last time.
+        if let Some(t) = &pb.track && pb.context != self.pb.context && !pb.shuffle && !self.wall && pb.context.as_ref().is_some_and(|c| *c == format!("spotify:album:{}", t.album_id)) && self.juke.solo().is_none() {
+            self.juke.put_on(&views::backcover::album_of(t));
+        }
+        // The built-in player doesn't say which songs are explicit; the lists do.
+        if let Some(t) = &mut pb.track && !t.explicit { t.explicit = self.queue.iter().chain(&self.lineup).chain(&self.juke.all).chain(&self.pb.track).any(|x| x.id == t.id && x.explicit); }
         let changed = self.pb.track.as_ref().map(|t| &t.id) != pb.track.as_ref().map(|t| &t.id);
         let theirs = if self.plays_inside(&pb) { self.inside.volume() } else { pb.volume };
         pb.volume = settled_volume(self.pb.volume, theirs, self.volume_set.map(|t| t.elapsed()));
@@ -331,7 +346,12 @@ impl App {
         self.progress_at = Instant::now();
         if changed {
             // What's next begins after the song that has just begun, before Spotify gets to say so.
-            if !self.is_demo() && let Some(i) = self.pb.track.as_ref().and_then(|t| self.queue.iter().position(|q| q.id == t.id)) { self.queue.drain(..=i); }
+            if !self.is_demo() {
+                let at = self.pb.track.as_ref().and_then(|t| self.queue.iter().position(|q| q.id == t.id));
+                if let Some(i) = at { self.queue.drain(..=i); }
+                // Spotify need only be asked when that leaves us guessing.
+                if at.is_none() || self.queue.len() < 5 { self.queue_due = Some(Instant::now() + Duration::from_millis(1200)); }
+            }
             self.juke.asked = None;
             // A list we no longer know the place in says nothing about what's next.
             if !self.pb.track.as_ref().is_some_and(|t| self.lineup.iter().any(|x| x.id == t.id) || self.juke.picks.iter().any(|x| x.id == t.id)) && !self.is_demo() { self.lineup.clear(); }
@@ -505,7 +525,7 @@ impl App {
         self.juke.off_course(true);
         // Playing something in order from another page puts the wall away; on Home it stays as it is.
         if self.scene != Scene::Home { (self.wall, self.wall_set) = (false, Instant::now()); }
-        if !self.is_demo() { self.send(Cmd::Shuffle(false)); }
+        if !self.is_demo() && self.pb.shuffle { self.send(Cmd::Shuffle(false)); }
         self.send(Cmd::PlayUris { uris, start });
     }
 
@@ -657,6 +677,7 @@ impl App {
             Kind::Playlist | Kind::Album | Kind::Artist => {
                 // The wall may be up while Spotify itself has shuffle off.
                 if self.wall && !self.pb.shuffle { self.send(Cmd::Shuffle(true)); }
+                if c.kind == Kind::Album && let Some(t) = self.cache.get(&c.id) { self.lineup = t.clone(); }
                 self.send(Cmd::PlayContext(c.uri.clone()));
             }
             _ => {
@@ -726,7 +747,7 @@ impl App {
         if self.here.as_ref().is_some_and(|h| !h.1) { return; }
         let front = self.juke.front.min(self.juke.songs.len());
         let mut fallback: Vec<String> = self.pb.track.iter().map(|t| t.uri.clone()).collect();
-        fallback.extend(self.juke.songs[front..].iter().take(50).map(|t| t.uri.clone()));
+        fallback.extend(self.juke.songs[front..].iter().take(50).map(|t| t.uri.clone()).filter(|u| !u.is_empty()));
         self.here = Some(("Looking for Spotify on this computer…".into(), false));
         self.send(Cmd::PlayHere { fallback });
     }
@@ -763,6 +784,12 @@ impl App {
     pub fn on_wall(&self) -> bool { self.wall && !self.peek }
 
     pub fn toggle_wall(&mut self) {
+        // An album that is on is shuffled as it is: a wall of one cover would be no use.
+        if self.juke.solo().is_some() {
+            self.pb.shuffle = !self.pb.shuffle;
+            self.toast(if self.pb.shuffle { "Shuffling this album" } else { "Playing this album in order" });
+            return self.send(Cmd::Shuffle(self.pb.shuffle));
+        }
         (self.wall, self.wall_set) = (!self.wall, Instant::now());
         self.pb.shuffle = self.wall;
         self.peek = false;
@@ -996,6 +1023,9 @@ impl App {
                 match self.pb.repeat { Repeat::Track => self.seek(0), _ => self.send(Cmd::Next) }
             }
         }
+        views::jukebox::attend(self);
+        if self.queue_due.is_some_and(|t| Instant::now() >= t) { self.queue_due = None; self.send(Cmd::LoadQueue); }
+        if let Some((_, uri)) = self.liked_due.take_if(|(t, _)| Instant::now() >= *t) { self.send(Cmd::CheckLiked(uri)); }
         if let Some(end) = self.sleep_at {
             let left = end.saturating_duration_since(Instant::now()).as_secs_f32();
             if left <= 0.0 {

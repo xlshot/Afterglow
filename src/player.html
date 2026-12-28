@@ -24,8 +24,28 @@ setInterval(async () => {
   told = Math.round(v * 1000);
   say({ t: 'volume', level: v });
 }, 1000);
+// Pause, skip and the like go straight to the player, without a request to Spotify's servers.
+function act(m) {
+  if (!live) return;
+  const does = { pause: () => player.pause(), resume: () => player.resume(), next: () => player.nextTrack(), prev: () => player.previousTrack(), seek: () => player.seek(m.ms) }[m.do];
+  if (does) does().catch(() => {});
+}
+const idOf = uri => (uri || '').split(':').pop();
+const size = i => i.width || (/0000b273/.test(i.url) ? 640 : /00001e02/.test(i.url) ? 300 : 64);
+const song = t => t && { type: t.type || 'track', id: t.id, uri: t.uri, name: t.name, duration_ms: t.duration_ms,
+  artists: (t.artists || []).map(a => ({ id: idOf(a.uri), name: a.name })),
+  album: { id: idOf(t.album.uri), name: t.album.name, images: (t.album.images || []).map(i => ({ url: i.url, width: size(i) })).sort((a, b) => b.width - a.width) } };
+// What is playing here, in the shape Spotify's servers describe it.
+function tell(s) {
+  const now = s && s.track_window && s.track_window.current_track;
+  if (s && !now) return;
+  say({ t: 'state', v: s ? { is_playing: !s.paused, progress_ms: Math.round(s.position), shuffle_state: !!s.shuffle, repeat_state: ['off', 'context', 'track'][s.repeat_mode] || 'off',
+    context: { uri: (s.context && s.context.uri) || '' }, item: { ...song(now), duration_ms: now.duration_ms || s.duration || 0 } } : null });
+}
+setInterval(async () => { if (live) tell(await player.getCurrentState().catch(() => null)); }, 5000);
 window.fromApp = m => {
   if (m.volume != null) { volume = m.volume; touched = Date.now(); told = -1; level(); }
+  if (m.do) act(m);
   if (m.token) { const w = waiting; waiting = []; w.forEach(f => f(m.token)); }
 };
 (window.early || []).forEach(window.fromApp);
@@ -44,8 +64,8 @@ window.onSpotifyWebPlaybackSDKReady = () => {
   protectedSound();
   player = new Spotify.Player({ name: 'Afterglow', volume, getOAuthToken: f => { waiting.push(f); say({ t: 'token' }); } });
   player.addListener('ready', e => { live = true; level(); say({ t: 'ready', id: e.device_id }); });
-  player.addListener('not_ready', () => say({ t: 'gone' }));
-  player.addListener('player_state_changed', () => say({ t: 'changed' }));
+  player.addListener('not_ready', () => { live = false; say({ t: 'gone' }); });
+  player.addListener('player_state_changed', tell);
   player.addListener('autoplay_failed', () => say({ t: 'error', kind: 'autoplay', message: '' }));
   for (const kind of ['initialization', 'authentication', 'account', 'playback'])
     player.addListener(kind + '_error', e => say({ t: 'error', kind, message: String(e && e.message || '') }));
