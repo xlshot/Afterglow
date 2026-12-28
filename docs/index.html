@@ -84,10 +84,9 @@ h1 { font-size: clamp(2.5rem, 7vw, 5.25rem); max-width: 13ch; margin-inline: aut
 .steps > li::before { content: counter(s); font-weight: 700; font-size: 3rem; line-height: 1; letter-spacing: -.04em; color: var(--lit); }
 .steps h3 { font-size: 1.4rem; margin-bottom: .55rem; }
 .steps p { max-width: 42rem; color: #d6cfe8; }
-.steps p + p, .steps details { margin-top: .8rem; }
-summary { cursor: pointer; font-weight: 700; padding-block: .35rem; }
-details ol { padding-left: 1.3rem; max-width: 42rem; color: #d6cfe8; }
-details li { padding-block: .3rem; }
+.steps p + p, .how { margin-top: .8rem; }
+.how { padding-left: 1.3rem; max-width: 42rem; color: #d6cfe8; }
+.how li { padding-block: .3rem; }
 code { font: 700 .95em Jakarta, sans-serif; color: #fff; background: #ffffff17; padding: .15em .45em; border-radius: 6px; overflow-wrap: anywhere; }
 .copy { font: 700 .875rem Jakarta, sans-serif; margin-left: .35rem; padding: .3rem .8rem; border-radius: 999px; border: 1px solid var(--lit); background: none; color: var(--lit); cursor: pointer; }
 .last { margin-top: 3.5rem; display: flex; flex-wrap: wrap; gap: 1rem 1.75rem; align-items: center; }
@@ -163,16 +162,13 @@ footer p { max-width: 44rem; }
         <p>It opens with made-up albums, so you can look around before you sign in.</p>
       </div></li>
       <li><div>
-        <h3>Get a Client ID</h3>
-        <p>Spotify asks for this code before an app like Afterglow can sign in. If a friend sent you theirs, use that. They need to add the email on your Spotify account first.</p>
-        <details>
-          <summary>Make your own, it's free</summary>
-          <ol>
+        <h3>Make your Client ID</h3>
+        <p>Spotify asks for this code before an app like Afterglow can sign in. It's free and takes a few minutes. Make your own rather than borrowing a friend's: Spotify limits how much each one can be used, and a shared one runs out faster.</p>
+          <ol class="how">
             <li>Open the <a href="https://developer.spotify.com/dashboard">Spotify developer dashboard</a>, sign in and choose <strong>Create app</strong>. Any name and description will do.</li>
             <li>Under Redirect URIs, add <code id="uri">http://127.0.0.1:8898/callback</code><button class="copy" id="copy" type="button">Copy</button></li>
             <li>Tick <strong>Web API</strong>, save, and copy the <strong>Client ID</strong>.</li>
           </ol>
-        </details>
       </div></li>
       <li><div>
         <h3>Connect Spotify</h3>
