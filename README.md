@@ -4,7 +4,7 @@ A Spotify player that doesn't look like Spotify. Written in Rust (egui + OpenGL 
 
 ## Install it
 Run `Afterglow-Setup.exe`. It installs for you alone, needs no administrator rights, and adds Start menu and desktop icons.
-(`Afterglow.exe` also runs on its own, without installing.) It opens in **demo mode** with made-up songs and a quiet synth
+The other `.exe` on the page is only there for the built-in updater. It opens in **demo mode** with made-up songs and a quiet synth
 loop, so you can try everything before signing in.
 
 Windows may show "Windows protected your PC", because the app isn't signed yet: choose **More info**, then **Run anyway**.
