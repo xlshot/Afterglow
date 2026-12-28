@@ -1,0 +1,64 @@
+# To release: raise the version in Cargo.toml, describe it in CHANGELOG.md, push to main.
+name: Build and release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # No separate Microsoft runtime to install.
+      RUSTFLAGS: -C target-feature=+crt-static
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is this version new?
+        id: v
+        run: |
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') { throw "No version in Cargo.toml" }
+          $version = $Matches[1]
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $tags = gh release list --limit 200 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($tags -contains "v$version") { "v$version is already out. Raise the version in Cargo.toml to release again."; "fresh=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          $log = Get-Content CHANGELOG.md -Raw
+          if ($log -notmatch ('(?ms)^## ' + [regex]::Escape($version) + '\s*?\r?\n(.*?)(?=^## |\z)')) { throw "Add a '## $version' section to CHANGELOG.md first" }
+          Set-Content notes.md $Matches[1].Trim()
+          "fresh=true" >> $env:GITHUB_OUTPUT
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        if: steps.v.outputs.fresh == 'true'
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item target/release/afterglow.exe Afterglow.exe
+      # A signing step goes here, before the installer is made and again after it.
+      - name: Make the installer
+        if: steps.v.outputs.fresh == 'true'
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress; if ($LASTEXITCODE -ne 0) { exit 1 } }
+          & $nsis "-DVERSION=${{ steps.v.outputs.version }}" installer/afterglow.nsi
+          exit $LASTEXITCODE
+      - name: Install it and see that it runs
+        if: steps.v.outputs.fresh == 'true'
+        run: |
+          Start-Process ./Afterglow-Setup.exe /S -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Afterglow\Afterglow.exe"
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash Afterglow.exe).Hash) { throw "Setup didn't install the file that was built" }
+          if ((Get-Item $exe).VersionInfo.ProductVersion -notlike "${{ steps.v.outputs.version }}*") { throw "The program shows the wrong version" }
+      - name: Publish
+        if: steps.v.outputs.fresh == 'true'
+        run: |
+          $tag = "v${{ steps.v.outputs.version }}"
+          gh release create $tag Afterglow-Setup.exe Afterglow.exe --title "Afterglow ${{ steps.v.outputs.version }}" --notes-file notes.md --target $env:GITHUB_SHA
+          exit $LASTEXITCODE
