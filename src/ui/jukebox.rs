@@ -75,23 +75,11 @@ pub struct State {
     /// The record turned around to show the back of its case.
     pub turned: Option<usize>,
     pub back: super::backcover::Scroll,
-    /// The row's own order, without what the music does to it.
-    row: Vec<Track>,
-    /// The record that was up last, and those before it, newest last.
-    standing: Option<Track>,
-    heard: Vec<Track>,
-    /// Where in `row` the music last was, for when a stranger plays.
-    home: usize,
-    /// The playing song and Next Up that the row was last arranged for.
-    lined: Option<(String, Vec<String>)>,
-    /// Songs were just chosen by hand: they stand together until the next one plays.
-    chosen: bool,
 }
 
 impl State {
     pub fn fill(&mut self, songs: Vec<Track>) {
         self.songs = songs.iter().take(CAPACITY).cloned().collect();
-        self.fresh_row();
         self.all = songs;
         self.filter = Filter::All;
         (self.pos, self.front) = (0.0, 0);
@@ -104,8 +92,6 @@ impl State {
         let songs = sift(&self.all, &filter, plays, chrono::Utc::now().timestamp());
         if songs.is_empty() { return false; }
         self.songs = songs;
-        self.fresh_row();
-        self.chosen = filter != Filter::All;
         self.filter = filter;
         self.front = playing.and_then(|p| self.songs.iter().position(|s| s.id == p.id)).unwrap_or(0);
         self.pos = self.front as f32;
@@ -129,57 +115,16 @@ impl State {
         self.front = self.front.saturating_add_signed(by).min(self.songs.len().saturating_sub(1));
         self.touched = Some(Instant::now());
     }
-    fn fresh_row(&mut self) {
-        self.row = self.songs.clone();
-        (self.standing, self.lined, self.chosen, self.home) = (None, None, false, 0);
-        self.heard.clear();
-    }
-    /// Stand the records the way the music goes: what was heard on the left, Next Up on the right.
-    fn line_up(&mut self, playing: &Track, next: &[Track]) {
-        if self.chosen || !self.up(Some(playing)) { return; }
-        if self.lined.as_ref().is_some_and(|(p, n)| *p == playing.id && n.iter().eq(next.iter().map(|t| &t.id))) { return; }
-        self.lined = Some((playing.id.clone(), next.iter().map(|t| t.id.clone()).collect()));
-        let Some(up) = self.songs.get(self.front).cloned() else { return };
-        let same = self.album_at == Some(self.front);
-        let known: HashSet<&str> = self.row.iter().map(|t| t.id.as_str()).collect();
-        let mut placed: HashSet<String> = [up.id.clone(), playing.id.clone()].into();
-        // The nearest come whatever they are; farther on, only records that belong here.
-        let mut coming: Vec<Track> = Vec::new();
-        for t in next {
-            if (coming.len() < 5 || known.contains(t.id.as_str())) && placed.insert(t.id.clone()) { coming.push(t.clone()); }
-        }
-        let mut heard: Vec<Track> = self.heard.iter().rev().filter(|t| placed.insert(t.id.clone())).cloned().collect();
-        heard.reverse();
-        let at = self.row.iter().position(|t| t.id == up.id);
-        if let Some(i) = at { self.home = i; }
-        // A stranger stands just after the last one that belongs.
-        let split = at.unwrap_or((self.home + 1).min(self.row.len()));
-        if playing.id != up.id { placed.remove(&playing.id); }
-        let rest = |part: &[Track]| part.iter().filter(|t| !placed.contains(&t.id)).cloned().collect::<Vec<_>>();
-        let mut songs = rest(&self.row[..split]);
-        songs.extend(heard);
-        let front = songs.len();
-        songs.push(up.clone());
-        songs.extend(coming);
-        songs.extend(rest(&self.row[split..]));
-        self.pos = (self.pos + front as f32 - self.front as f32).max(0.0);
-        if same { self.album_at = Some(front); }
-        self.turned = self.turned.filter(|i| *i == self.front).map(|_| front);
-        (self.songs, self.front, self.standing, self.guest) = (songs, front, Some(up), None);
-    }
     /// Bring the record for a newly playing song to the front.
     fn follow(&mut self, t: &Track) {
         let same = |s: &Track| !t.album_id.is_empty() && s.album_id == t.album_id;
         let front = self.songs.get(self.front);
-        let staying = front.is_some_and(|s| same(s) && self.album_at == Some(self.front));
+        let staying = front.is_some_and(|s| same(s) && (self.album_at == Some(self.front) || s.id == self.seen_track));
         let known = self.songs.iter().position(|s| s.id == t.id);
         self.seen_track = t.id.clone();
-        // Tracks picked from the back of a case play on without moving that record.
+        // The next song of the album at the front keeps that record where it is.
         if staying || (known.is_none() && front.is_some_and(same)) { self.album_at = Some(self.front); return; }
         self.album_at = None;
-        self.chosen = false;
-        if let Some(t) = self.standing.take() { self.heard.push(t); }
-        if self.heard.len() > 4 { self.heard.remove(0); }
         if self.guest.as_ref() != Some(&t.id) && let Some(i) = self.guest.take().and_then(|g| self.songs.iter().position(|s| s.id == g)) {
             self.songs.remove(i);
             if i < self.front { self.front -= 1; self.pos = (self.pos - 1.0).max(0.0); }
@@ -273,7 +218,6 @@ fn row(app: &mut App, ui: &mut Ui, m: Map) {
     if let Some(t) = &current && app.juke.seen_track != t.id && app.juke.touched.is_none_or(|t| t.elapsed().as_secs_f32() > 8.0) {
         app.juke.follow(t);
     }
-    if let Some(t) = &current && app.juke.touched.is_none_or(|t| t.elapsed().as_secs_f32() > 8.0) { app.juke.line_up(t, &app.queue); }
     let last = app.juke.songs.len() - 1;
     if resp.hovered() && !app.palette.open {
         let d: f32 = ui.ctx().input(|i| i.events.iter().filter_map(|e| match e {
@@ -500,7 +444,6 @@ mod tests {
         let mut s = State::default();
         s.fill(vec![t("a1", "a"), t("b1", "b"), t("a3", "a")]);
         s.follow(&t("a1", "a"));
-        s.stay();
         // More songs of the same album, on the row or not, keep its record at the front.
         for id in ["a2", "a3"] {
             s.follow(&t(id, "a"));
@@ -558,49 +501,6 @@ mod tests {
         assert_eq!(s.songs.len(), 2);
         assert!(s.choose(Filter::All, &plays, None));
         assert_eq!(s.songs.len(), 4);
-    }
-
-    #[test]
-    fn next_up_stands_to_the_right() {
-        let t = |id: &str| Track { id: id.into(), album_id: format!("album {id}"), ..Default::default() };
-        let l = |s: &str| s.chars().map(|c| t(&c.to_string())).collect::<Vec<_>>();
-        let row = |s: &State| s.songs.iter().map(|t| t.id.clone()).collect::<String>();
-        let mut s = State::default();
-        s.fill(l("abcdefgh"));
-        // In order: nothing moves.
-        s.follow(&t("c")); s.line_up(&t("c"), &l("defgh"));
-        assert_eq!((row(&s).as_str(), s.front), ("abcdefgh", 2));
-        // Another order: Next Up on the right, what was just on at the left.
-        s.follow(&t("g")); s.line_up(&t("g"), &l("bxe"));
-        assert_eq!(row(&s), "adfcgbxeh");
-        assert_eq!(s.songs[s.front].id, "g");
-        // A song from elsewhere comes up, with its own next.
-        s.follow(&t("b")); s.line_up(&t("b"), &l("xe"));
-        s.follow(&t("x")); s.line_up(&t("x"), &l("eh"));
-        let i = s.front;
-        assert_eq!(s.songs[i - 1..i + 3].iter().map(|t| t.id.as_str()).collect::<String>(), "bxeh");
-        // Every record is still there, once; the stranger leaves in time.
-        for id in ["e", "h", "a", "d", "f"] { s.follow(&t(id)); s.line_up(&t(id), &[]); }
-        let mut all: Vec<char> = row(&s).chars().collect(); all.sort();
-        assert_eq!(all.iter().collect::<String>(), "abcdefgh");
-        // Songs picked with a filter stand together until the next one plays.
-        s.choose(Filter::Artist("none".into()), &[], None);
-        s.chosen = true;
-        let before = row(&s);
-        s.line_up(&s.songs[s.front].clone(), &l("zz"));
-        assert_eq!(row(&s), before);
-    }
-
-    #[test]
-    fn an_album_played_from_its_case_keeps_the_record_up() {
-        let t = |id: &str, album: &str| Track { id: id.into(), album_id: album.into(), ..Default::default() };
-        let mut s = State::default();
-        s.fill(vec![t("a1", "a"), t("b1", "b"), t("c1", "c")]);
-        s.follow(&t("a1", "a")); s.line_up(&t("a1", "a"), &[]);
-        s.stay();
-        s.follow(&t("a2", "a")); s.line_up(&t("a2", "a"), &[t("a3", "a"), t("c1", "c")]);
-        assert_eq!(s.songs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a1", "a3", "c1", "b1"]);
-        assert!(s.up(Some(&t("a2", "a"))));
     }
 
     #[test]

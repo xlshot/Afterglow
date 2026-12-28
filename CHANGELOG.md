@@ -1,5 +1,8 @@
 # Changes
 
+## 1.1.1
+- The records on the jukebox stand in the playlist's own order again
+
 ## 1.1.0
 - Afterglow plays music by itself: the Spotify app no longer has to be open. The first time, your browser asks you to allow it. Needs Spotify Premium
 - The volume is even from quiet to loud, never blares, and no longer jumps back after you change it
