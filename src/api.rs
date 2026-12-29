@@ -199,12 +199,13 @@ impl std::error::Error for ApiError {}
 
 fn status_of(e: &anyhow::Error) -> u16 { e.downcast_ref::<ApiError>().map_or(0, |e| e.status) }
 
-fn session_path() -> Option<PathBuf> { dirs::config_dir().map(|d| d.join("afterglow").join("session.json")) }
+fn session_path() -> Option<PathBuf> { crate::paths::config().map(|d| d.join("session.json")) }
 
 fn save_session(client_id: &str, refresh: &str, scope: &str) -> Result<()> {
     let path = session_path().ok_or_else(|| anyhow!("no config directory"))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     let data = serde_json::to_vec(&Saved { client_id: client_id.into(), refresh_token: refresh.into(), scope: scope.into() })?;
+    let data = crate::secret::lock(&data).ok_or_else(|| anyhow!("Windows couldn't protect the sign-in"))?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -227,7 +228,27 @@ fn delete_session() {
 }
 
 fn load_session() -> Option<Saved> {
-    serde_json::from_slice(&std::fs::read(session_path()?).ok()?).ok()
+    read_session(&std::fs::read(session_path()?).ok()?)
+}
+/// Up to 1.1.4 it was kept as plain JSON; that still opens, and is locked the next time it is saved.
+fn read_session(data: &[u8]) -> Option<Saved> {
+    serde_json::from_slice(data).ok().or_else(|| serde_json::from_slice(&crate::secret::unlock(data)?).ok())
+}
+
+/// After disconnecting, nothing that came from the account stays behind: lists, covers and the web player's data.
+/// Settings and the history of what was played here are the person's own and are kept.
+fn forget_account() {
+    if cfg!(test) { return; }
+    std::thread::spawn(|| {
+        let cache = crate::paths::cache();
+        for d in [cache.as_ref().map(|c| c.join("lists")), cache.as_ref().map(|c| c.join("art")), crate::paths::player()].into_iter().flatten() {
+            // The web player takes a moment to let go of its files.
+            for _ in 0..10 {
+                if !d.exists() || std::fs::remove_dir_all(&d).is_ok() { break; }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- main loop
@@ -317,7 +338,9 @@ async fn run(events: Sender<Event>, wake: Wake, mut rx: mpsc::UnboundedReceiver<
                 ctx.epoch.fetch_add(1, Ordering::SeqCst);
                 *s = None;
                 delete_session();
+                ctx.me.lock().unwrap().clear();
                 drop(s);
+                forget_account();
                 ctx.emit(Event::LoggedOut);
             }
             Cmd::Play | Cmd::Pause | Cmd::Next | Cmd::Prev | Cmd::Seek(_) | Cmd::Volume(_) | Cmd::Shuffle(_)
@@ -1294,7 +1317,7 @@ struct Kept { mark: String, items: Vec<Value> }
 fn kept_path(ctx: &Ctx, id: &str) -> Option<PathBuf> {
     if cfg!(test) { return None; }
     let safe = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
-    Some(dirs::cache_dir()?.join("afterglow").join("lists").join(format!("{}-{}.json", safe(&ctx.me.lock().unwrap()), safe(id))))
+    Some(crate::paths::cache()?.join("lists").join(format!("{}-{}.json", safe(&ctx.me.lock().unwrap()), safe(id))))
 }
 fn recall(ctx: &Ctx, id: &str) -> Option<Kept> { serde_json::from_slice(&std::fs::read(kept_path(ctx, id)?).ok()?).ok() }
 fn keep(ctx: &Ctx, id: &str, mark: &str, items: &[Value]) {
@@ -1524,7 +1547,7 @@ async fn fetch_lyrics(http: &reqwest::Client, t: &Track) -> Option<Lyrics> {
 
 fn art_cache_path(url: &str) -> Option<PathBuf> {
     let name = URL_SAFE_NO_PAD.encode(Sha256::digest(url.as_bytes()));
-    dirs::cache_dir().map(|d| d.join("afterglow").join("art").join(name))
+    crate::paths::cache().map(|d| d.join("art").join(name))
 }
 
 fn decode_art(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
@@ -1635,6 +1658,14 @@ mod tests {
             "artists": [{ "id": "a", "name": "A", "href": "h" }], "album": { "id": "b", "name": "B", "images": [{ "url": "u", "width": 640 }], "x": 1 } } });
         assert_eq!(format!("{:?}", parse_entry(&slim(&v))), format!("{:?}", parse_entry(&v)));
         assert!(parse_entry(&v).is_some() && slim(&v)["item"]["popularity"].is_null());
+    }
+
+    #[test]
+    fn a_sign_in_from_an_older_version_still_opens() {
+        let plain = br#"{"client_id":"c","refresh_token":"r"}"#;
+        assert_eq!(read_session(plain).unwrap().refresh_token, "r");
+        assert_eq!(read_session(&crate::secret::lock(plain).unwrap()).unwrap().refresh_token, "r");
+        assert!(read_session(b"neither").is_none());
     }
 
     #[test]

@@ -307,7 +307,7 @@ fn account(app: &mut App, ui: &mut Ui) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         if let Some(u) = app.user.clone() {
             ui.label(format!("Connected as {u}."));
-            if ui.button(theme::icon_text(ic::SIGN_OUT, "Disconnect")).clicked() { app.send(Cmd::Logout); }
+            if ui.button(theme::icon_text(ic::SIGN_OUT, "Disconnect")).on_hover_text("Also removes the sign-in, saved lists and covers from this PC. Your settings and history stay.").clicked() { app.send(Cmd::Logout); }
         } else {
             ui.label("You're in demo mode: made-up songs, real features. To use your own music (Spotify Premium needed):");
             ui.add_space(6.0);
@@ -333,7 +333,9 @@ fn account(app: &mut App, ui: &mut Ui) {
                     app.toast("A Client ID is 32 letters and numbers");
                 }
             }
+            ui.label(RichText::new("By connecting you agree to the terms of use and privacy policy below.").font(f(12.0)).color(DIM));
         }
+        if ui.link("Privacy and terms").clicked() { let _ = open::that("https://afterglow.xlshot.com/privacy.html"); }
         ui.add_space(14.0);
         ui.separator();
         ui.label(RichText::new("Extras").font(fb(16.0)));

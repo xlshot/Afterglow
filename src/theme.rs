@@ -29,9 +29,9 @@ pub fn install_fonts(ctx: &egui::Context) {
         "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/YuGothM.ttc", "C:/Windows/Fonts/malgun.ttf",
         "C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/seguisym.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ].iter().enumerate() {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Some(bytes) = crate::paths::mapped(path) {
             let name = format!("sys{i}");
-            d.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+            d.font_data.insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
             fallbacks.push(name);
         }
     }

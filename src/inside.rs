@@ -214,7 +214,7 @@ mod host {
         fn open(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
             let look = Window::default_attributes().with_title("Afterglow player").with_visible(false).with_skip_taskbar(true);
             let window = el.create_window(look).map_err(|e| e.to_string())?;
-            let context = self.context.insert(WebContext::new(dirs::data_local_dir().map(|d| d.join("Afterglow").join("player"))));
+            let context = self.context.insert(WebContext::new(crate::paths::player()));
             let view = WebViewBuilder::new_with_web_context(context)
                 .with_custom_protocol("afterglow".into(), |_, _| Response::builder().header("Content-Type", "text/html; charset=utf-8").body(include_bytes!("player.html").as_slice().into()).unwrap())
                 // Protected music only plays on a secure page.

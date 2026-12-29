@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Afterglow: privacy and terms</title>
+<meta name="description" content="What Afterglow keeps on your PC, what it sends and to whom, and the terms of use.">
+<link rel="icon" href="img/icon.png">
+<style>
+@font-face { font-family: Jakarta; font-weight: 500; font-display: swap; src: url(img/jakarta-medium.woff2) format("woff2"); }
+@font-face { font-family: Jakarta; font-weight: 700; font-display: swap; src: url(img/jakarta-bold.woff2) format("woff2"); }
+* { box-sizing: border-box; }
+body { margin: 0; background: #150c2e; color: #e4ddf3; font: 500 1.0625rem/1.65 Jakarta, system-ui, sans-serif; }
+main { width: min(44rem, 100% - 2.5rem); margin: 0 auto; padding: 2rem 0 5rem; }
+a { color: #8ff5da; text-underline-offset: .2em; }
+:focus-visible { outline: 3px solid #8ff5da; outline-offset: 4px; border-radius: 6px; }
+h1, h2 { color: #f3effc; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance; }
+h1 { font-size: clamp(2rem, 6vw, 3rem); margin: 2.5rem 0 1rem; }
+h2 { font-size: 1.4rem; margin: 2.5rem 0 .6rem; }
+li { margin: .45rem 0; }
+code { overflow-wrap: anywhere; font-size: .92em; }
+</style>
+</head>
+<body>
+<main>
+<a href="./">Back to Afterglow</a>
+<h1>Privacy and terms</h1>
+<p>Last changed December 28, 2026. Afterglow is a free, personal project by xlshot. It isn't made by, or connected to, Spotify.</p>
+
+<h2>In short</h2>
+<p>Afterglow has no servers, no accounts of its own, no ads and no tracking. What it knows about you stays on your PC. It talks to the services below only to do its job.</p>
+
+<h2>What is kept on your PC</h2>
+<ul>
+<li><b>Your Spotify sign-in.</b> A key that Spotify gives the app, never your password. It is encrypted by Windows, so only your Windows account can open it.</li>
+<li><b>Your Spotify name and account id,</b> to show who is connected.</li>
+<li><b>Copies of your playlists' song lists, and album covers,</b> so they load quickly.</li>
+<li><b>Your settings, and a history</b> of what played while Afterglow was open. The History page is made from it.</li>
+<li><b>Data of Spotify's web player,</b> which runs hidden inside Afterglow and may set its own cookies there.</li>
+</ul>
+
+<h2>What is sent, and to whom</h2>
+<ul>
+<li><b>Spotify</b> gets your requests: what to play, search for or change. <a href="https://www.spotify.com/legal/privacy-policy/">Spotify's privacy policy</a> applies.</li>
+<li><b>LRCLIB</b> (<a href="https://lrclib.net/">lrclib.net</a>), a free lyrics service, gets the title, artist, album and length of the song that is on, to find its lyrics. Nothing says who you are, but like any website it sees your internet address.</li>
+<li><b>GitHub</b> is asked now and then whether there is a new version, unless you turn that off.</li>
+</ul>
+<p>Nothing is sent to the maker of Afterglow, and nothing is sold or shared with anyone else.</p>
+
+<h2>Sound</h2>
+<p>The visuals move by listening to the sound your PC plays. That sound is looked at for a moment and dropped. It is never recorded or sent. You can turn this off under Speakers and devices.</p>
+
+<h2>Removing your data</h2>
+<ul>
+<li><b>Disconnect Spotify:</b> choose the round account button, then Disconnect. This removes the sign-in, your name, the saved lists, the covers and the web player's data.</li>
+<li><b>Take back Afterglow's access:</b> remove it on <a href="https://www.spotify.com/account/apps/">your Spotify account's Apps page</a>.</li>
+<li><b>Settings and history:</b> these stay until you delete them. Close Afterglow and delete the folder <code>%APPDATA%\afterglow</code>.</li>
+</ul>
+
+<h2>Terms of use</h2>
+<ul>
+<li>Afterglow is offered as it is, without any warranty. xlshot is responsible for Afterglow; Spotify and other third parties are not liable for it.</li>
+<li>No promise is made on Spotify's behalf. All implied warranties about Spotify's platform, service and content are disclaimed, including merchantability, fitness for a particular purpose and non-infringement.</li>
+<li>You may not change, or make new works from, Spotify's platform, service or content, and you may not decompile, reverse-engineer or take them apart, as far as the law allows this to be forbidden.</li>
+<li>Afterglow is for your own, non-commercial listening. You need Spotify Premium, and Spotify's own terms apply to you.</li>
+<li>Afterglow isn't meant for children.</li>
+<li>Spotify is a third-party beneficiary of these terms and may enforce them directly.</li>
+</ul>
+
+<h2>Questions</h2>
+<p>Ask on <a href="https://github.com/xlshot/Afterglow/issues">Afterglow's GitHub page</a>. Messages there are public, so leave out anything private.</p>
+</main>
+</body>
+</html>

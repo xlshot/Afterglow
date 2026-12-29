@@ -1,5 +1,11 @@
 # Changes
 
+## 1.1.5
+- Much lighter on your PC: in our tests, playing took less than a quarter of the processor time it did before, with less memory and less work for the graphics card
+- Your Spotify sign-in is now encrypted by Windows. You stay signed in when you update
+- Disconnect also removes the saved lists, covers and web player data from your PC. Your settings and history stay
+- A page about privacy and terms, linked from the account panel
+
 ## 1.1.4
 - Playing an album gives it the jukebox to itself, turned to its track list, so it always matches Next Up. A button leads back to your playlist, which also returns once something else plays
 - Shuffle on an album shuffles just that album

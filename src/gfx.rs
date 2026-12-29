@@ -1,65 +1,126 @@
-//! GPU shaders: the living background and the visualizers, plus textured art helpers.
-use crate::audio::{Analysis, BANDS, WAVE};
+//! GPU shaders: the living background, plus textured art helpers.
+use crate::audio::Analysis;
 use eframe::egui::{self, pos2, Color32, Mesh, Pos2, Rect, TextureId};
 use eframe::{egui_glow, glow};
 use glow::HasContext;
-use std::sync::Arc;
-
-pub const VISUALS: [&str; 6] = ["Nebula", "Warp Tunnel", "Neon Horizon", "Liquid Chrome", "Solar Ring", "Laser Scope"];
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct Frame {
-    pub mode: i32,
     pub time: f32,
-    pub energy_time: f32,
     pub dim: f32,
     pub colors: [Color32; 3],
-    pub audio: Analysis,
+    /// Bass, mid, treble and beat.
+    pub level: [f32; 4],
+}
+impl Frame {
+    pub fn new(time: f32, dim: f32, colors: [Color32; 3], a: &Analysis) -> Self { Frame { time, dim, colors, level: [a.bass, a.mid, a.treble, a.beat] } }
 }
 
-pub struct Shader { program: glow::Program, vao: glow::VertexArray }
+type Place = Option<glow::UniformLocation>;
+/// The drifting clouds are soft and slow, and by far the most work. They are drawn at half size,
+/// at most 30 times a second, into a picture that the rest of the backdrop is laid over.
+#[derive(Default)]
+struct Clouds { fbo: Option<glow::Framebuffer>, tex: Option<glow::Texture>, size: (i32, i32), at: f32 }
+
+pub struct Shader {
+    clouds: glow::Program, clouds_at: [Place; 2],
+    stage: glow::Program, stage_at: [Place; 8],
+    vao: glow::VertexArray,
+    drawn: Mutex<Clouds>,
+}
+
+fn build(gl: &glow::Context, version: &str, frag: &str) -> Result<glow::Program, String> {
+    unsafe {
+        let program = gl.create_program()?;
+        let mut shaders = Vec::new();
+        for (kind, src) in [(glow::VERTEX_SHADER, VERT), (glow::FRAGMENT_SHADER, frag)] {
+            let s = gl.create_shader(kind)?;
+            gl.shader_source(s, &format!("{version}{src}"));
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) { return Err(gl.get_shader_info_log(s)); }
+            gl.attach_shader(program, s);
+            shaders.push(s);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) { return Err(gl.get_program_info_log(program)); }
+        for s in shaders { gl.detach_shader(program, s); gl.delete_shader(s); }
+        Ok(program)
+    }
+}
+
+impl Clouds {
+    fn fit(&mut self, gl: &glow::Context, size: (i32, i32)) -> Result<(), String> {
+        if self.size == size { return Ok(()); }
+        unsafe {
+            let tex = match self.tex { Some(t) => t, None => *self.tex.insert(gl.create_texture()?) };
+            let fbo = match self.fbo { Some(f) => f, None => *self.fbo.insert(gl.create_framebuffer()?) };
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            // Half floats keep the dark parts free of bands; plain bytes where those can't be drawn to.
+            for (kept, kind) in [(glow::RGBA16F, glow::HALF_FLOAT), (glow::RGBA8, glow::UNSIGNED_BYTE)] {
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, kept as i32, size.0, size.1, 0, glow::RGBA, kind, glow::PixelUnpackData::Slice(None));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                    (self.size, self.at) = (size, f32::MIN);
+                    return Ok(());
+                }
+            }
+        }
+        Err("no picture to draw the clouds in".into())
+    }
+}
 
 impl Shader {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let header = egui_glow::ShaderVersion::get(gl);
         let version = if header.is_embedded() { "#version 300 es\nprecision highp float;\n" } else { "#version 330 core\n" };
-        unsafe {
-            let program = gl.create_program()?;
-            let mut shaders = Vec::new();
-            for (kind, src) in [(glow::VERTEX_SHADER, VERT), (glow::FRAGMENT_SHADER, FRAG)] {
-                let s = gl.create_shader(kind)?;
-                gl.shader_source(s, &format!("{version}{src}"));
-                gl.compile_shader(s);
-                if !gl.get_shader_compile_status(s) { return Err(gl.get_shader_info_log(s)); }
-                gl.attach_shader(program, s);
-                shaders.push(s);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) { return Err(gl.get_program_info_log(program)); }
-            for s in shaders { gl.detach_shader(program, s); gl.delete_shader(s); }
-            Ok(Self { program, vao: gl.create_vertex_array()? })
-        }
+        let (clouds, stage) = (build(gl, version, &format!("{NOISE}{CLOUDS}"))?, build(gl, version, &format!("{NOISE}{STAGE}"))?);
+        let at = |p, n: &str| unsafe { gl.get_uniform_location(p, n) };
+        Ok(Self {
+            clouds_at: ["res", "time"].map(|n| at(clouds, n)),
+            stage_at: ["res", "time", "dim", "c1", "c2", "c3", "lvl", "clouds"].map(|n| at(stage, n)),
+            clouds, stage, vao: unsafe { gl.create_vertex_array()? }, drawn: Default::default(),
+        })
     }
 
-    fn draw(&self, gl: &glow::Context, f: &Frame, w: f32, h: f32) {
+    fn draw(&self, gl: &glow::Context, f: &Frame, view: [i32; 4], target: Option<glow::Framebuffer>) {
+        let [x, y, w, h] = view;
+        if w < 1 || h < 1 { return; }
+        let mut c = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
-            let loc = |n: &str| gl.get_uniform_location(self.program, n);
-            gl.uniform_2_f32(loc("res").as_ref(), w, h);
-            gl.uniform_1_i32(loc("mode").as_ref(), f.mode);
-            gl.uniform_1_f32(loc("time").as_ref(), f.time);
-            gl.uniform_1_f32(loc("etime").as_ref(), f.energy_time);
-            gl.uniform_1_f32(loc("dim").as_ref(), f.dim);
-            for (i, n) in ["c1", "c2", "c3"].iter().enumerate() {
-                let c = f.colors[i];
-                gl.uniform_3_f32(loc(n).as_ref(), c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
+            gl.active_texture(glow::TEXTURE0);
+            let small = ((w + 1) / 2, (h + 1) / 2);
+            let ready = c.fit(gl, small);
+            if ready.is_ok() && (f.time - c.at).abs() >= 0.030 {
+                c.at = f.time;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, c.fbo);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.viewport(0, 0, small.0, small.1);
+                gl.use_program(Some(self.clouds));
+                gl.uniform_2_f32(self.clouds_at[0].as_ref(), w as f32, h as f32);
+                gl.uniform_1_f32(self.clouds_at[1].as_ref(), f.time);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.enable(glow::BLEND);
+                gl.enable(glow::SCISSOR_TEST);
             }
-            gl.uniform_4_f32(loc("lvl").as_ref(), f.audio.bass, f.audio.mid, f.audio.treble, f.audio.beat);
-            let spec: [f32; BANDS] = f.audio.spectrum;
-            gl.uniform_1_f32_slice(loc("spec[0]").as_ref(), &spec);
-            let wave: [f32; WAVE / 2] = std::array::from_fn(|i| f.audio.wave[i * 2]);
-            gl.uniform_1_f32_slice(loc("wav[0]").as_ref(), &wave);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, target);
+            gl.viewport(x, y, w, h);
+            gl.bind_texture(glow::TEXTURE_2D, c.tex);
+            gl.use_program(Some(self.stage));
+            let at = &self.stage_at;
+            gl.uniform_2_f32(at[0].as_ref(), w as f32, h as f32);
+            gl.uniform_1_f32(at[1].as_ref(), f.time);
+            gl.uniform_1_f32(at[2].as_ref(), f.dim);
+            for (i, c) in f.colors.iter().enumerate() { gl.uniform_3_f32(at[3 + i].as_ref(), c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0); }
+            let [bass, mid, treble, beat] = f.level;
+            gl.uniform_4_f32(at[6].as_ref(), bass, mid, treble, beat);
+            gl.uniform_1_i32(at[7].as_ref(), 0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
@@ -69,7 +130,7 @@ pub fn paint(ui: &egui::Ui, rect: Rect, shader: &Arc<Shader>, frame: Frame) {
     let shader = shader.clone();
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
         let v = info.viewport_in_pixels();
-        shader.draw(painter.gl(), &frame, v.width_px as f32, v.height_px as f32);
+        shader.draw(painter.gl(), &frame, [v.left_px, v.from_bottom_px, v.width_px, v.height_px], painter.intermediate_fbo());
     });
     ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
 }
@@ -141,17 +202,11 @@ void main() {
 }
 "#;
 
-const FRAG: &str = r#"
+const NOISE: &str = r#"
 in vec2 uv;
 out vec4 o;
 uniform vec2 res;
-uniform int mode;
-uniform float time, etime, dim;
-uniform vec3 c1, c2, c3;
-uniform vec4 lvl;          // bass mid treble beat
-uniform float spec[64];
-uniform float wav[128];
-
+uniform float time;
 float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
@@ -163,155 +218,41 @@ float fbm(vec2 p) {
     for (int i = 0; i < 5; i++) { v += a * noise(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p; a *= 0.5; }
     return v;
 }
-float band(float x) {
-    float f = clamp(x, 0.0, 1.0) * 63.0;
-    int i = int(floor(f));
-    return mix(spec[i], spec[min(i + 1, 63)], fract(f));
-}
-float wave(float x) {
-    float f = clamp(x, 0.0, 1.0) * 127.0;
-    int i = int(floor(f));
-    return mix(wav[i], wav[min(i + 1, 127)], fract(f));
-}
-vec3 pal(float t) {
-    t = fract(t) * 3.0;
-    if (t < 1.0) return mix(c1, c2, t);
-    if (t < 2.0) return mix(c2, c3, t - 1.0);
-    return mix(c3, c1, t - 2.0);
-}
-float stars(vec2 p, float scale) {
-    vec2 g = p * scale, i = floor(g), f = fract(g) - 0.5;
-    float h = hash(i);
-    if (h < 0.93) return 0.0;
-    vec2 off = vec2(hash(i + 7.1), hash(i + 3.3)) - 0.5;
-    return smoothstep(0.09, 0.0, length(f - off * 0.7)) * (0.5 + 0.5 * sin(time * 2.0 + h * 60.0));
-}
+"#;
 
-vec3 nebula(vec2 p) {
-    float t = etime * 0.08;
-    vec2 q = vec2(fbm(p * 1.3 + t), fbm(p * 1.3 - t + 4.0));
-    vec2 r = vec2(fbm(p * 1.6 + q * 2.2 + vec2(1.7, 9.2) + t), fbm(p * 1.6 + q * 2.2 + vec2(8.3, 2.8) - t));
-    float n = fbm(p * 1.2 + r * 2.0);
-    vec3 col = mix(vec3(0.015, 0.012, 0.035), c1 * 0.55, smoothstep(0.25, 0.85, n));
-    col = mix(col, c2 * 0.75, smoothstep(0.45, 0.95, r.x) * 0.7);
-    col += c3 * pow(max(r.y - 0.45, 0.0), 2.0) * (1.4 + lvl.x * 2.5);
-    col += vec3(stars(p + q * 0.05, 38.0) + stars(p, 71.0) * 0.6) * (0.5 + lvl.z);
-    return col * (0.75 + 0.35 * lvl.x);
-}
-
-vec3 tunnel(vec2 p) {
-    float r = length(p) + 1e-3, a = atan(p.y, p.x);
-    float z = 0.35 / r + etime * 0.55;
-    float seg = (a / 6.28318 + 0.5);
-    float s = band(abs(fract(seg * 2.0 + z * 0.03) - 0.5) * 1.7);
-    float rings = pow(1.0 - abs(fract(z * 2.0) - 0.5) * 2.0, 8.0);
-    float spokes = pow(1.0 - abs(fract(seg * 24.0 + z * 0.15) - 0.5) * 2.0, 10.0);
-    vec3 col = pal(z * 0.08) * (rings * (0.35 + s * 2.2) + spokes * (0.12 + s));
-    col += pal(seg + time * 0.03) * s * s * 0.35;
-    col *= smoothstep(0.02, 0.45, r);
-    col += c2 * exp(-r * 9.0) * (0.4 + lvl.w * 1.4);
-    return col;
-}
-
-vec3 horizon(vec2 p) {
-    float h = 0.02;
-    vec3 col = mix(vec3(0.02, 0.005, 0.06), c2 * 0.35, smoothstep(0.55, 0.0, p.y - h));
-    col += vec3(stars(p, 45.0)) * smoothstep(0.1, 0.4, p.y);
-    vec2 sc = p - vec2(0.0, 0.2);
-    float sr = 0.2 + lvl.x * 0.025;
-    float sun = smoothstep(sr, sr - 0.004, length(sc));
-    float cut = step(0.35, fract((sc.y - time * 0.02) * 28.0) + smoothstep(-0.08, 0.14, sc.y));
-    col = mix(col, mix(c1, c3, smoothstep(-0.2, 0.2, sc.y)) * 1.15, sun * cut);
-    col += c1 * exp(-max(length(sc) - sr, 0.0) * 11.0) * 0.35;
-    // Mountains follow the spectrum.
-    float mx = abs(p.x) * 0.8;
-    float m = h + 0.012 + band(mx) * 0.2 * smoothstep(0.02, 0.3, abs(p.x));
-    if (p.y < m && p.y > h) col = vec3(0.01, 0.0, 0.03);
-    col += c3 * exp(-abs(p.y - m) * 260.0) * step(h, p.y);
-    if (p.y < h) {
-        float d = 0.12 / (h - p.y + 0.004);
-        float gx = abs(fract(p.x * d * 2.2) - 0.5);
-        float gz = abs(fract(d * 1.2 + etime * 0.9) - 0.5);
-        float fw = d * 0.012;
-        float line = smoothstep(0.5 - fw, 0.5, gx) + smoothstep(0.5 - fw * 1.6, 0.5, gz);
-        col = vec3(0.012, 0.0, 0.03) + c2 * line * (0.55 + lvl.x) * exp(-d * 0.11);
-        col += c1 * exp(-(h - p.y) * 22.0) * 0.5;
-    }
-    return col;
-}
-
-vec3 chrome(vec2 p) {
-    float t = etime * 0.45;
-    float field = 0.0;
-    for (int i = 0; i < 7; i++) {
-        float fi = float(i);
-        float e = band(fi / 8.0 + 0.04);
-        vec2 c = vec2(sin(t * (0.7 + fi * 0.13) + fi * 2.1), cos(t * (0.5 + fi * 0.17) + fi * 4.2)) * (0.16 + 0.045 * fi);
-        float rad = 0.055 + e * 0.085;
-        field += rad * rad / (dot(p - c, p - c) + 1e-4);
-    }
-    vec3 bg = nebula(p * 0.6) * 0.3;
-    float edge = smoothstep(0.9, 1.05, field);
-    float depth = clamp((field - 1.0) * 0.45, 0.0, 1.0);
-    vec3 liquid = pal(depth * 0.9 + p.y * 0.6 + time * 0.04);
-    liquid += 0.55 * pow(0.5 + 0.5 * sin(field * 5.0 - time * 1.5), 6.0);
-    liquid *= 0.55 + 0.6 * sqrt(depth);
-    vec3 col = mix(bg, liquid, edge);
-    col += c2 * exp(-abs(field - 1.0) * 7.0) * 0.6;
-    return col;
-}
-
-vec3 ring(vec2 p) {
-    p *= 1.2;
-    float r = length(p), a = atan(p.x, p.y) / 3.14159;
-    float s = band(abs(a));
-    vec3 col = nebula(p) * 0.25;
-    float base = 0.19 + lvl.x * 0.025;
-    float bars = smoothstep(0.42, 0.28, abs(fract(a * 90.0) - 0.5));
-    float len = base + s * 0.24;
-    col += pal(abs(a) + time * 0.05) * bars * step(base, r) * step(r, len) * 1.2;
-    col += pal(abs(a)) * exp(-abs(r - len) * 60.0) * s * 0.7;
-    float w = wave(abs(a)) * 0.035;
-    col += vec3(1.0) * exp(-abs(r - base + 0.025 - w) * 320.0) * 0.8;
-    col += c1 * exp(-r * 7.0) * (0.25 + lvl.w);
-    col += c3 * exp(-abs(r - 0.47 - lvl.w * 0.08) * 90.0) * lvl.w;
-    return col;
-}
-
-vec3 scope(vec2 p) {
-    float x = uv.x;
-    vec3 col = vec3(0.008, 0.006, 0.02);
-    vec2 g = abs(fract(p * 10.0) - 0.5);
-    col += c1 * 0.05 * (smoothstep(0.47, 0.5, g.x) + smoothstep(0.47, 0.5, g.y));
-    for (int i = 0; i < 5; i++) {
-        float fi = float(i);
-        float y = wave(x * 0.85 + fi * 0.03) * (0.24 - fi * 0.025) * sin(x * 3.14159) + sin(x * 9.0 + time + fi) * 0.006 * fi;
-        float d = abs(p.y - y);
-        col += pal(fi * 0.21 + x * 0.4) * (0.0022 / (d + 0.0015)) * (1.0 - fi * 0.16);
-    }
-    float b = band(x);
-    col += pal(x) * step(uv.y, b * 0.16) * step(0.2, fract(x * 96.0)) * 0.45;
-    return col;
-}
-
-// The app's backdrop: a violet night with drifting clouds and strands of light over a dark floor.
-float strand(float d, float core, float soft) { return exp(-abs(d) * core) + 0.30 * exp(-abs(d) * soft); }
-float hot(float x, float at, float w) { float k = (x - at) / w; return exp(-k * k); }
-vec3 stage(vec2 p) {
-    float wide = res.x / res.y;
+/// How thick each of the three layers of cloud is.
+const CLOUDS: &str = r#"
+void main() {
     vec2 u = vec2(uv.x, 1.0 - uv.y);
-    float t = time * 0.02;
-    vec3 col = mix(vec3(0.006, 0.005, 0.010) + c1 * 0.022, vec3(0.003, 0.002, 0.006) + c3 * 0.010, u.y);
-    // Clouds, thickest along a diagonal from the lower left to the upper right.
+    float wide = res.x / res.y, t = time * 0.02;
     vec2 q = vec2(u.x * wide, u.y) * 2.1 + vec2(t, -t * 0.7);
     float warp = fbm(q * 1.4 + 3.0);
     float n = fbm(q + warp * 1.5);
     float wisps = fbm(vec2((q.x + q.y) * 0.9, (q.y - q.x) * 0.35) * 1.8 + warp);
+    o = vec4(n, wisps, fbm(q * 0.8 + 9.0), 1.0);
+}
+"#;
+
+const STAGE: &str = r#"
+uniform float dim;
+uniform vec3 c1, c2, c3;
+uniform vec4 lvl;          // bass mid treble beat
+uniform sampler2D clouds;
+
+// The app's backdrop: a violet night with drifting clouds and strands of light over a dark floor.
+float strand(float d, float core, float soft) { return exp(-abs(d) * core) + 0.30 * exp(-abs(d) * soft); }
+float hot(float x, float at, float w) { float k = (x - at) / w; return exp(-k * k); }
+vec3 stage() {
+    vec2 u = vec2(uv.x, 1.0 - uv.y);
+    vec3 col = mix(vec3(0.006, 0.005, 0.010) + c1 * 0.022, vec3(0.003, 0.002, 0.006) + c3 * 0.010, u.y);
+    // Clouds, thickest along a diagonal from the lower left to the upper right.
+    vec3 fog = texture(clouds, uv).rgb;
+    float n = fog.x, wisps = fog.y;
     float lane = u.y - (0.78 - 0.80 * u.x);
     float band = exp(-lane * lane * 11.0);
     col += c1 * pow(max(n - 0.18, 0.0), 2.4) * band * (2.0 + lvl.x * 0.9);
     col += c2 * pow(max(wisps - 0.15, 0.0), 3.6) * band * (3.4 + lvl.y * 1.5);
-    col += c3 * pow(max(fbm(q * 0.8 + 9.0) - 0.25, 0.0), 2.4) * 0.75;
+    col += c3 * pow(max(fog.z - 0.25, 0.0), 2.4) * 0.75;
     col += c1 * exp(-dot(u - vec2(0.36, 0.40), u - vec2(0.36, 0.40)) * 12.0) * (0.05 + lvl.x * 0.07);
     // Strands of light. Each has a bright core, a soft body and a faint veil hanging below it.
     float sway = sin(time * 0.21) * 0.008, lift = lvl.x * 0.010;
@@ -337,15 +278,7 @@ vec3 stage(vec2 p) {
     return col;
 }
 void main() {
-    vec2 p = (uv - 0.5) * vec2(res.x / res.y, 1.0);
-    vec3 col;
-    if (mode == 0) col = nebula(p);
-    else if (mode == 1) col = tunnel(p);
-    else if (mode == 2) col = horizon(p);
-    else if (mode == 3) col = chrome(p);
-    else if (mode == 4) col = ring(p);
-    else if (mode == 5) col = scope(p);
-    else col = stage(p);
+    vec3 col = stage();
     col *= 1.0 - 0.45 * pow(length(uv - 0.5) * 1.25, 2.4);
     col *= 1.0 - dim;
     col += (hash(uv * res + fract(time)) - 0.5) / 180.0;

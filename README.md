@@ -66,5 +66,6 @@ only show the songs of playlists you own or collaborate on, and allow at most 5 
 ## Build from source
 `cargo run --release` (on Linux, install `libasound2-dev` first).
 
-Your settings, history and sign-in are stored in `%APPDATA%\afterglow`.
+Your settings, history and sign-in are stored in `%APPDATA%\afterglow`. The sign-in is encrypted by Windows.
+Set the environment variable `AFTERGLOW_DATA` to an empty folder to try demo mode or a clean start without touching them.
 Fonts: Plus Jakarta Sans (OFL) and Phosphor icons (MIT), licences in `assets/`.

@@ -27,6 +27,8 @@ pub enum Drawer { Queue, Devices, Song, Sleep, Account }
 #[derive(Default)]
 pub struct Palette { pub open: bool, pub query: String, pub selected: usize, pub sent: String, pub changed: Option<Instant>, pub focus: bool }
 
+struct Cover { tex: TextureHandle, pal: [Color32; 3], seen: Instant }
+
 pub struct App {
     pub store: Store,
     api: Api,
@@ -47,7 +49,7 @@ pub struct App {
     pub results: (String, Vec<Track>, Vec<Collection>),
     pub lyrics: Option<(String, Option<Lyrics>)>,
     pub liked: HashMap<String, bool>,
-    pub art: HashMap<String, (TextureHandle, [Color32; 3])>,
+    art: HashMap<String, Cover>,
     art_requested: HashSet<String>,
     pub colors: [Color32; 3],
 
@@ -75,7 +77,8 @@ pub struct App {
     pub ab: (Option<u32>, Option<u32>),
     listened_ms: f32,
     skip_guard: Instant,
-    pub energy_time: f32,
+    /// How often the screen shows a new picture, and when that was last looked up.
+    refresh: (u32, Option<Instant>),
     pub client_id_input: String,
     shot_pending: u8,
     shot: Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>,
@@ -175,12 +178,12 @@ impl App {
             colors: [Color32::from_rgb(150, 90, 255), Color32::from_rgb(255, 70, 160), Color32::from_rgb(40, 210, 255)],
             scene: Scene::Home, drawer: None, palette: Palette::default(), filter: String::new(), toasts: Vec::new(), notices: Vec::new(), unread: false, autoplayed: String::new(),
             mini: false, sleep_at: None, sleep_volume: None, volume_set: None, queue_due: None, liked_due: None, wall_took: String::new(), volume_rest: 0.0, ab: (None, None),
-            listened_ms: 0.0, skip_guard: Instant::now(), energy_time: 0.0, shot_pending: 0, shot: Default::default(),
+            listened_ms: 0.0, skip_guard: Instant::now(), refresh: (0, None), shot_pending: 0, shot: Default::default(),
             juke: Default::default(), lyric_scroll: 0.0, side_fits: false, side_slide: 0.0, card_slide: [0.0; 2], side_width: 212.0, deck_flat: 0.0, leans: Vec::new(), lineup: Vec::new(), updater: Default::default(), update_checked: None, peek: false, wall: false, wall_set: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now), changed_at: None, big: false, big_since: None, big_auto: false, was_full: false, last_input: Instant::now(), last_move: Instant::now(), nudge: 0.0, awake: false, lyrics_big: false, cache: HashMap::new(), wanted: HashSet::new(), detail: false, artist_songs: false, trail: Vec::new(), artists: HashMap::new(), removed: None, demo_plays: Vec::new(), search_query: String::new(),
             demo_queue: Vec::new(), demo_index: 0, demo_picks: 0, here: None, last_save: Instant::now(),
         };
         app.start_demo();
-        if dirs::config_dir().is_some_and(|d| d.join("afterglow").join("session.json").exists()) {
+        if crate::paths::config().is_some_and(|d| d.join("session.json").exists()) {
             app.pb.playing = false;
             app.toast("Reconnecting to Spotify…");
         }
@@ -368,7 +371,7 @@ impl App {
         if rgba.len() != w * h * 4 || w == 0 { return; }
         let pal = theme::palette(rgba);
         // Keep textures modest: a big library can put hundreds of covers on screen.
-        let img = match image::RgbaImage::from_raw(w as u32, h as u32, rgba.to_vec()) {
+        let img = match image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w as u32, h as u32, rgba) {
             Some(full) if w.max(h) > 640 => {
                 let small = image::imageops::thumbnail(&full, 640, 640);
                 egui::ColorImage::from_rgba_unmultiplied([640, 640], small.as_raw())
@@ -376,16 +379,27 @@ impl App {
             _ => egui::ColorImage::from_rgba_unmultiplied([w, h], rgba),
         };
         let tex = ctx.load_texture(&url, img, egui::TextureOptions::LINEAR);
-        self.art.insert(url, (tex, pal));
+        self.art.insert(url, Cover { tex, pal, seen: Instant::now() });
+    }
+    /// Let go of covers nobody has looked at for a while; they are on disk if they're wanted again.
+    fn forget_covers(&mut self) {
+        const KEEP: usize = 160;
+        if self.art.len() <= KEEP { return; }
+        let mut old: Vec<(Instant, String)> = self.art.iter().filter(|(_, c)| c.seen.elapsed() > Duration::from_secs(20)).map(|(u, c)| (c.seen, u.clone())).collect();
+        old.sort();
+        for (_, url) in old.into_iter().take(self.art.len() - KEEP) {
+            self.art.remove(&url);
+            self.art_requested.remove(&url);
+        }
     }
 
     /// Texture for a cover, requesting it if we don't have it yet.
     pub fn cover(&mut self, ctx: &egui::Context, url: Option<&str>) -> Option<egui::TextureId> {
         let url = url?;
-        if let Some((t, _)) = self.art.get(url) { return Some(t.id()); }
+        if let Some(c) = self.art.get_mut(url) { c.seen = Instant::now(); return Some(c.tex.id()); }
         if let Some(i) = url.strip_prefix("demo:").and_then(|s| s.parse::<usize>().ok()) {
             self.add_art(ctx, url.into(), 384, 384, &demo::cover(i));
-            return self.art.get(url).map(|a| a.0.id());
+            return self.art.get(url).map(|a| a.tex.id());
         }
         self.want_art(url.into());
         None
@@ -1118,7 +1132,8 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let began = Instant::now();
         let ctx = ui.ctx().clone();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         self.drain_events(&ctx);
@@ -1132,7 +1147,7 @@ impl eframe::App for App {
         let lead = if self.scene == Scene::Home && !self.on_wall() && !self.big { self.juke.front_art() } else { None };
         if let Some(url) = lead.or_else(|| self.pb.track.as_ref().and_then(|t| t.art_url.clone())) {
             self.cover(&ctx, Some(&url));
-            if let Some((_, pal)) = self.art.get(&url) {
+            if let Some(Cover { pal, .. }) = self.art.get(&url) {
                 let k = 1.0 - (-dt * 2.5f32).exp();
                 for i in 0..3 {
                     let (a, b) = (self.colors[i], pal[i]);
@@ -1150,27 +1165,24 @@ impl eframe::App for App {
         let here = self.pb.device.as_ref().is_some_and(|d| self.inside.device().as_ref() == Some(&d.id));
         self.audio.hear_process(if here { self.inside.pid() } else { 0 }, self.pb.playing && self.pb.volume > 0, self.inside.undo_volume());
         let audio = self.audio.analysis();
-        self.energy_time += dt * if self.pb.playing { 0.6 + audio.bass * 1.6 + audio.beat * 1.2 } else { 0.25 };
 
         let full = ui.max_rect();
         // One night sky behind everything, brightest on Home.
         ui.painter().rect_filled(full, 0, views::kit::BG);
         if let Some(shader) = self.shader.clone().filter(|_| !self.mini) {
-            gfx::paint(ui, full, &shader, gfx::Frame {
-                mode: 6,
-                time: ctx.input(|i| i.time) as f32 % 3600.0,
-                energy_time: self.energy_time % 3600.0,
-                dim: if self.scene == Scene::Home || self.big { 0.0 } else { 0.55 },
-                colors: self.colors,
-                audio: audio.clone(),
-            });
+            let dim = if self.scene == Scene::Home || self.big { 0.0 } else { 0.55 };
+            gfx::paint(ui, full, &shader, gfx::Frame::new((ctx.input(|i| i.time) % 3600.0) as f32, dim, self.colors, &audio));
         }
 
         views::draw(self, ui, full, &audio);
 
-        // Animate at full rate while something is moving.
-        if self.pb.playing || audio.live { ctx.request_repaint(); }
-        else { ctx.request_repaint_after(Duration::from_millis(33)); }
+        // Keep step with the screen while music plays. Otherwise only the backdrop drifts along.
+        self.forget_covers();
+        let rest = if self.pb.playing || audio.live {
+            if self.refresh.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) { self.refresh = (crate::screen::refresh(frame), Some(Instant::now())); }
+            crate::screen::rest(self.refresh.0, began.elapsed())
+        } else { Duration::from_millis(if ctx.input(|i| i.focused) { 33 } else { 100 }) };
+        ctx.request_repaint_after(rest);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

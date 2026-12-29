@@ -96,7 +96,7 @@ fn yes() -> bool { true }
 
 impl Store {
     pub fn load() -> Self {
-        let path = dirs::config_dir().map(|d| d.join("afterglow").join("store.json"));
+        let path = crate::paths::config().map(|d| d.join("store.json"));
         let mut s: Store = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
             Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
                 // Keep an unreadable file instead of overwriting it with defaults.

@@ -1,7 +1,6 @@
 //! Top island, mini player, toasts.
 use crate::app::App;
 use crate::audio::{Analysis, BANDS};
-use crate::gfx;
 use crate::icons as ic;
 use crate::model::Cmd;
 use crate::theme::{self, TEXT, DIM, alpha, fb, f, icon_btn};
@@ -37,7 +36,6 @@ pub fn mini(app: &mut App, ui: &mut Ui, full: Rect, audio: &Analysis) {
     let dur = t.duration_ms.max(1);
     let (resp, val) = theme::slider(ui, "mseek", bar, app.progress() as f32 / dur as f32, app.colors[0]);
     if let Some(v) = val { if resp.clicked() || resp.drag_stopped() { app.seek((v * dur as f32) as u32); } }
-    let _ = gfx::VISUALS;
 }
 
 pub fn toasts(app: &mut App, ui: &mut Ui, full: Rect) {
